@@ -2,7 +2,7 @@
 name = "rediscache"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "Idiomatic async Rust caching library for Redis, Valkey, and Dragonfly"
 license = "MIT OR Apache-2.0"
 
