@@ -107,6 +107,19 @@ Measured with `cargo bench --all-features --bench codecs` ([benches/codecs.rs](b
 
 *(Note: `Cache::get` uses a zero-copy `Cow::Borrowed` fast path when `CodecId::NONE` is stored, avoiding even the copy shown in the `none` codec baseline above. Setting `min_compress_size` — e.g. `256` to `1024` bytes — avoids paying `zstd`/`gzip`/`flate` setup latency on small entries.)*
 
+## Examples
+
+Runnable examples live under [`examples/`](examples/):
+
+```bash
+# Standalone in-memory examples (no Redis required)
+cargo run --example migration --all-features
+cargo run --example otel --all-features
+
+# Live Redis / Valkey / Dragonfly example
+REDIS_URL=redis://127.0.0.1:6379 cargo run --example basic --all-features
+```
+
 ## Testing & Benchmarks
 
 ```bash

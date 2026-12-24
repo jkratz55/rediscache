@@ -64,3 +64,15 @@ criterion = "0.5"
 name = "codecs"
 harness = false
 required-features = ["msgpack", "json", "all-compression"]
+
+[[example]]
+name = "basic"
+required-features = ["msgpack", "zstd", "tokio"]
+
+[[example]]
+name = "migration"
+required-features = ["msgpack", "json", "gzip", "zstd", "test-utils"]
+
+[[example]]
+name = "otel"
+required-features = ["msgpack", "zstd", "otel", "test-utils"]
