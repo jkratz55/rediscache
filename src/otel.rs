@@ -473,20 +473,6 @@ impl OpGuard {
     }
 
     #[inline]
-    pub(crate) fn set_key_count(&mut self, count: usize) {
-        #[cfg(not(any(feature = "otel", feature = "tracing")))]
-        let _ = count;
-
-        #[cfg(feature = "otel")]
-        if let Some(cx) = &self.otel_cx {
-            cx.span()
-                .set_attribute(KeyValue::new("cache.key_count", count as i64));
-        }
-        #[cfg(feature = "tracing")]
-        self.tracing_span.record("cache.key_count", count as u64);
-    }
-
-    #[inline]
     pub(crate) fn set_value_sizes(&mut self, wire_size: u64, serialized_size: u64) {
         #[cfg(not(any(feature = "otel", feature = "tracing")))]
         let _ = (wire_size, serialized_size);

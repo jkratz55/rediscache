@@ -144,7 +144,10 @@ impl<B: RedisBackend> Cache<B> {
             .expect("active codec validated at build time")
     }
 
-    async fn encode_value<T: Serialize>(&self, value: &T) -> Result<EncodedPayload, Error> {
+    async fn encode_value<T: Serialize + ?Sized>(
+        &self,
+        value: &T,
+    ) -> Result<EncodedPayload, Error> {
         let observer = &self.inner.observer;
         let observe = observer.is_active();
         let serializer = self.active_serializer();
@@ -527,6 +530,15 @@ impl<B: RedisBackend> Cache<B> {
     }
 
     /// Atomically fetch and delete a value (`GETDEL`).
+    ///
+    /// # Warning: Data Loss on Decode Failure
+    ///
+    /// Redis deletes the key atomically as part of `GETDEL` before returning the raw bytes to
+    /// the client. If decoding fails (for example, due to a mismatched type `T`, an unregistered
+    /// serializer/codec, a corrupt header, or [`CompressionError::MaxDecodedSizeExceeded`]), the
+    /// key has **already been deleted** from the server and the raw payload is not restored.
+    ///
+    /// If you need non-destructive decoding, use [`Cache::get`] followed by [`Cache::delete`].
     pub async fn get_del<T: DeserializeOwned>(
         &self,
         key: impl AsRef<str>,
@@ -722,7 +734,7 @@ impl<B: RedisBackend> Cache<B> {
 
     // --- Writes ---
 
-    async fn set_internal<T: Serialize>(
+    async fn set_internal<T: Serialize + ?Sized>(
         &self,
         op: &'static str,
         key: &str,
@@ -774,7 +786,7 @@ impl<B: RedisBackend> Cache<B> {
     }
 
     /// Encode and store a value with the given TTL (`SET`).
-    pub async fn set<T: Serialize>(
+    pub async fn set<T: Serialize + ?Sized>(
         &self,
         key: impl AsRef<str>,
         value: &T,
@@ -786,7 +798,7 @@ impl<B: RedisBackend> Cache<B> {
     }
 
     /// Store only if the key does not exist (`SET ... NX`). Returns `true` if set.
-    pub async fn set_if_absent<T: Serialize>(
+    pub async fn set_if_absent<T: Serialize + ?Sized>(
         &self,
         key: impl AsRef<str>,
         value: &T,
@@ -803,7 +815,7 @@ impl<B: RedisBackend> Cache<B> {
     }
 
     /// Store only if the key already exists (`SET ... XX`). Returns `true` if updated.
-    pub async fn set_if_present<T: Serialize>(
+    pub async fn set_if_present<T: Serialize + ?Sized>(
         &self,
         key: impl AsRef<str>,
         value: &T,
@@ -827,14 +839,21 @@ impl<B: RedisBackend> Cache<B> {
         K: AsRef<str>,
         V: Serialize,
     {
+        let items: Vec<(String, V)> = entries
+            .into_iter()
+            .map(|(key, value)| (self.format_key(key.as_ref()).into_owned(), value))
+            .collect();
+
         self.inner
             .observer
-            .observe("mset", None, None, |mut guard| async move {
-                let iter = entries.into_iter();
-                let (lower, _) = iter.size_hint();
-                let mut encoded_entries = Vec::with_capacity(lower);
+            .observe("mset", None, Some(items.len()), |guard| async move {
+                if items.is_empty() {
+                    guard.finish_ok();
+                    return Ok(());
+                }
 
-                for (key, value) in iter {
+                let mut encoded_entries = Vec::with_capacity(items.len());
+                for (full_key, value) in items {
                     let encoded = match self.encode_value(&value).await {
                         Ok(e) => e,
                         Err(err) => {
@@ -842,15 +861,7 @@ impl<B: RedisBackend> Cache<B> {
                             return Err(err);
                         }
                     };
-                    let full_key = self.format_key(key.as_ref()).into_owned();
                     encoded_entries.push((full_key, encoded.wire));
-                }
-
-                guard.set_key_count(encoded_entries.len());
-
-                if encoded_entries.is_empty() {
-                    guard.finish_ok();
-                    return Ok(());
                 }
 
                 match self.backend.mset_bytes(&encoded_entries).await {
@@ -882,56 +893,60 @@ impl<B: RedisBackend> Cache<B> {
         V: Serialize,
     {
         let ttl = ttl.into();
+        let items: Vec<(String, V)> = entries
+            .into_iter()
+            .map(|(key, value)| (self.format_key(key.as_ref()).into_owned(), value))
+            .collect();
+
         self.inner
             .observer
-            .observe("mset_with_ttl", None, None, |mut guard| async move {
-                let raw_ttl = match ttl.to_raw_ttl(false) {
-                    Ok(t) => t,
-                    Err(err) => {
-                        guard.finish_err(&err);
-                        return Err(err);
-                    }
-                };
-
-                let iter = entries.into_iter();
-                let (lower, _) = iter.size_hint();
-                let mut encoded_entries = Vec::with_capacity(lower);
-
-                for (key, value) in iter {
-                    let encoded = match self.encode_value(&value).await {
-                        Ok(e) => e,
+            .observe(
+                "mset_with_ttl",
+                None,
+                Some(items.len()),
+                |guard| async move {
+                    let raw_ttl = match ttl.to_raw_ttl(false) {
+                        Ok(t) => t,
                         Err(err) => {
                             guard.finish_err(&err);
                             return Err(err);
                         }
                     };
-                    let full_key = self.format_key(key.as_ref()).into_owned();
-                    encoded_entries.push((full_key, encoded.wire));
-                }
 
-                guard.set_key_count(encoded_entries.len());
-
-                if encoded_entries.is_empty() {
-                    guard.finish_ok();
-                    return Ok(());
-                }
-
-                match self
-                    .backend
-                    .mset_with_ttl_bytes(&encoded_entries, raw_ttl)
-                    .await
-                {
-                    Ok(()) => {
+                    if items.is_empty() {
                         guard.finish_ok();
-                        Ok(())
+                        return Ok(());
                     }
-                    Err(err) => {
-                        let err = Error::Backend(err);
-                        guard.finish_err(&err);
-                        Err(err)
+
+                    let mut encoded_entries = Vec::with_capacity(items.len());
+                    for (full_key, value) in items {
+                        let encoded = match self.encode_value(&value).await {
+                            Ok(e) => e,
+                            Err(err) => {
+                                guard.finish_err(&err);
+                                return Err(err);
+                            }
+                        };
+                        encoded_entries.push((full_key, encoded.wire));
                     }
-                }
-            })
+
+                    match self
+                        .backend
+                        .mset_with_ttl_bytes(&encoded_entries, raw_ttl)
+                        .await
+                    {
+                        Ok(()) => {
+                            guard.finish_ok();
+                            Ok(())
+                        }
+                        Err(err) => {
+                            let err = Error::Backend(err);
+                            guard.finish_err(&err);
+                            Err(err)
+                        }
+                    }
+                },
+            )
             .await
     }
 

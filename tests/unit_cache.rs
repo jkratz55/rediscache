@@ -553,3 +553,86 @@ fn builder_validation_rejects_invalid_configs() {
         ));
     }
 }
+
+#[cfg(any(feature = "msgpack", feature = "json"))]
+#[tokio::test]
+async fn set_methods_accept_unsized_str_and_slices() {
+    let cache = default_test_cache(TestBackend::new());
+
+    cache.set("greeting", "hello", Ttl::Persist).await.unwrap();
+    assert_eq!(
+        cache.get::<String>("greeting").await.unwrap().as_deref(),
+        Some("hello")
+    );
+
+    assert!(
+        !cache
+            .set_if_absent("greeting", "ignored", Ttl::Persist)
+            .await
+            .unwrap()
+    );
+    assert!(
+        cache
+            .set_if_absent("new_str", "created", Ttl::Persist)
+            .await
+            .unwrap()
+    );
+    assert!(
+        cache
+            .set_if_present("greeting", "updated", Ttl::Persist)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        cache.get::<String>("greeting").await.unwrap().as_deref(),
+        Some("updated")
+    );
+    assert_eq!(
+        cache.get::<String>("new_str").await.unwrap().as_deref(),
+        Some("created")
+    );
+
+    let nums: &[u32] = &[1, 2, 3];
+    cache.set("nums", nums, Ttl::Persist).await.unwrap();
+    assert_eq!(
+        cache.get::<Vec<u32>>("nums").await.unwrap(),
+        Some(vec![1, 2, 3])
+    );
+}
+
+#[cfg(any(feature = "msgpack", feature = "json"))]
+#[tokio::test]
+async fn batch_methods_with_mapped_iterators_work_inside_tokio_spawn() {
+    let cache = default_test_cache(TestBackend::new());
+
+    tokio::spawn(async move {
+        let ks = ["a".to_string(), "b".to_string()];
+
+        cache.mset(ks.iter().map(|k| (k, 1u32))).await.unwrap();
+        let fetched = cache
+            .mget::<u32>(ks.iter().map(|k| k.as_str()))
+            .await
+            .unwrap();
+        assert_eq!(fetched.len(), 2);
+        assert_eq!(fetched.get("a"), Some(&1));
+        assert_eq!(fetched.get("b"), Some(&1));
+
+        cache
+            .mset_with_ttl(ks.iter().map(|k| (k, 2u32)), Duration::from_secs(60))
+            .await
+            .unwrap();
+        let ordered = cache
+            .mget_ordered::<u32>(ks.iter().map(|k| k.as_str()))
+            .await
+            .unwrap();
+        assert_eq!(ordered, vec![Some(2), Some(2)]);
+
+        let removed = cache
+            .delete_many(ks.iter().map(|k| k.as_str()))
+            .await
+            .unwrap();
+        assert_eq!(removed, 2);
+    })
+    .await
+    .unwrap();
+}
