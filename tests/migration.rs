@@ -74,10 +74,7 @@ async fn migrate_from_json_gzip_to_msgpack_zstd_without_flushing() {
         new_entry.header.unwrap(),
         Header::new(SerializerId::MSGPACK, CodecId::ZSTD)
     );
-    assert_eq!(
-        new_cache.get::<Record>("rec:2").await.unwrap(),
-        Some(rec2)
-    );
+    assert_eq!(new_cache.get::<Record>("rec:2").await.unwrap(), Some(rec2));
 }
 
 #[cfg(all(
@@ -173,7 +170,10 @@ async fn migrate_from_custom_serializer_and_custom_codec() {
 
     // New writes use MsgPack + Zstd
     let rec2 = sample_record(78);
-    migrated.set("custom:78", &rec2, Ttl::Persist).await.unwrap();
+    migrated
+        .set("custom:78", &rec2, Ttl::Persist)
+        .await
+        .unwrap();
     let raw2 = migrated.inspect_raw("custom:78").await.unwrap().unwrap();
     assert_eq!(
         raw2.header.unwrap(),

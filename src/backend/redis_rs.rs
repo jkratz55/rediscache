@@ -168,10 +168,7 @@ async fn single_node_persist<C: ConnectionLike>(
     Ok(updated == 1)
 }
 
-async fn single_node_pttl<C: ConnectionLike>(
-    conn: &mut C,
-    key: &str,
-) -> Result<i64, BackendError> {
+async fn single_node_pttl<C: ConnectionLike>(conn: &mut C, key: &str) -> Result<i64, BackendError> {
     Ok(redis::cmd("PTTL").arg(key).query_async(conn).await?)
 }
 
@@ -216,10 +213,7 @@ macro_rules! impl_single_node_backend {
                 single_node_set(&mut conn, key, value, ttl, cond).await
             }
 
-            async fn mset_bytes(
-                &self,
-                entries: &[(String, Vec<u8>)],
-            ) -> Result<(), BackendError> {
+            async fn mset_bytes(&self, entries: &[(String, Vec<u8>)]) -> Result<(), BackendError> {
                 let mut conn = self.clone();
                 single_node_mset(&mut conn, entries).await
             }
@@ -273,11 +267,7 @@ impl RedisBackend for redis::cluster_async::ClusterConnection {
         single_node_get(&mut conn, key).await
     }
 
-    async fn get_ex_bytes(
-        &self,
-        key: &str,
-        ttl: RawTtl,
-    ) -> Result<Option<Vec<u8>>, BackendError> {
+    async fn get_ex_bytes(&self, key: &str, ttl: RawTtl) -> Result<Option<Vec<u8>>, BackendError> {
         let mut conn = self.clone();
         single_node_get_ex(&mut conn, key, ttl).await
     }

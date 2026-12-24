@@ -12,16 +12,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::TestBackend;
-#[cfg(feature = "msgpack")]
-use rediscache::compression::{CompressionCodec, CustomCodec};
-#[cfg(feature = "msgpack")]
-use rediscache::CompressionError;
 #[cfg(any(feature = "msgpack", all(feature = "json", feature = "zstd")))]
 use rediscache::CodecId;
+#[cfg(feature = "msgpack")]
+use rediscache::CompressionError;
 #[cfg(feature = "custom-serializers")]
 use rediscache::SerializerId;
+#[cfg(feature = "msgpack")]
+use rediscache::compression::{CompressionCodec, CustomCodec};
 #[cfg(any(feature = "msgpack", feature = "json"))]
-use rediscache::{BackendError, Error, Header, HeaderError, RawTtl, RedisBackend, SetCondition, Ttl, TtlStatus};
+use rediscache::{
+    BackendError, Error, Header, HeaderError, RawTtl, RedisBackend, SetCondition, Ttl, TtlStatus,
+};
 use rediscache::{BuildError, Cache};
 #[cfg(any(feature = "msgpack", feature = "json"))]
 use serde::{Deserialize, Serialize};
@@ -58,9 +60,14 @@ fn default_test_cache(backend: TestBackend) -> Cache<TestBackend> {
 
 #[cfg(any(feature = "msgpack", feature = "json"))]
 #[test]
-fn cache_is_clone_send_and_sync() {
-    fn assert_traits<T: Clone + Send + Sync>() {}
+fn cache_is_clone_send_sync_and_debug() {
+    fn assert_traits<T: Clone + Send + Sync + std::fmt::Debug>() {}
     assert_traits::<Cache<TestBackend>>();
+
+    let builder = Cache::builder(TestBackend::new());
+    assert!(format!("{builder:?}").contains("CacheBuilder"));
+    let cache = default_test_cache(TestBackend::new());
+    assert!(format!("{cache:?}").contains("Cache"));
 }
 
 #[cfg(any(feature = "msgpack", feature = "json"))]
@@ -237,7 +244,10 @@ async fn unified_cache_handles_multiple_types_and_all_operations() {
     // delete & delete_many
     assert!(cache.delete("k1").await.unwrap());
     assert!(!cache.delete("k1").await.unwrap());
-    assert_eq!(cache.delete_many(&["k1", "k2", "missing"]).await.unwrap(), 1);
+    assert_eq!(
+        cache.delete_many(&["k1", "k2", "missing"]).await.unwrap(),
+        1
+    );
 }
 
 #[cfg(any(feature = "msgpack", feature = "json"))]
@@ -444,7 +454,9 @@ fn builder_validation_rejects_invalid_configs() {
         }
 
         assert!(matches!(
-            Cache::builder(backend.clone()).compression(BadCodec).build(),
+            Cache::builder(backend.clone())
+                .compression(BadCodec)
+                .build(),
             Err(BuildError::InvalidCustomCodecId(42))
         ));
 

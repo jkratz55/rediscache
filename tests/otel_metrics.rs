@@ -137,7 +137,8 @@ async fn otel_records_lookups_durations_sizes_decode_errors_and_spans() {
 
     #[cfg(feature = "zstd")]
     let (builder, expected_codec) = (
-        builder.compression(rediscache::compression::ZstdCodec::default().with_max_decoded_size(2048)),
+        builder
+            .compression(rediscache::compression::ZstdCodec::default().with_max_decoded_size(2048)),
         "zstd",
     );
     #[cfg(not(feature = "zstd"))]
@@ -158,7 +159,13 @@ async fn otel_records_lookups_durations_sizes_decode_errors_and_spans() {
 
     // 3. Decode error: invalid header
     backend.insert_raw("bad-hdr", b"not-a-header".to_vec());
-    assert!(cache.get::<Item>("bad-hdr").await.unwrap_err().is_invalid_header());
+    assert!(
+        cache
+            .get::<Item>("bad-hdr")
+            .await
+            .unwrap_err()
+            .is_invalid_header()
+    );
 
     // 4. Decode error: unsupported format (unregistered serializer 250)
     let mut unsup = Header::new(SerializerId::from_raw(250), CodecId::NONE)
@@ -398,7 +405,10 @@ async fn otel_records_cache_key_when_record_keys_in_spans_enabled() {
     let builder = builder.serializer(rediscache::serializer::JsonSerializer);
     let cache = builder.build().unwrap();
 
-    cache.set("secret:key:123", &42u32, Ttl::Persist).await.unwrap();
+    cache
+        .set("secret:key:123", &42u32, Ttl::Persist)
+        .await
+        .unwrap();
 
     let spans = span_exporter.get_finished_spans().unwrap();
     let set_span = spans
@@ -412,4 +422,133 @@ async fn otel_records_cache_key_when_record_keys_in_spans_enabled() {
             .any(|kv| kv.key.as_str() == "cache.key" && kv.value == Value::from("secret:key:123")),
         "expected cache.key attribute when record_keys_in_spans is true"
     );
+}
+
+#[tokio::test]
+async fn otel_records_cancelled_operation_and_propagates_parent_context() {
+    use opentelemetry::trace::TraceContextExt;
+    use rediscache::{BackendError, RawTtl, RedisBackend, SetCondition};
+    use std::time::Duration;
+
+    #[derive(Clone)]
+    struct SlowAndInspectingBackend {
+        stall: bool,
+        saw_valid_parent_span: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl RedisBackend for SlowAndInspectingBackend {
+        async fn get_bytes(&self, _key: &str) -> Result<Option<Vec<u8>>, BackendError> {
+            let cx = opentelemetry::Context::current();
+            if cx.span().span_context().is_valid() {
+                self.saw_valid_parent_span
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if self.stall {
+                std::future::pending::<()>().await;
+            }
+            Ok(None)
+        }
+        async fn get_ex_bytes(&self, _: &str, _: RawTtl) -> Result<Option<Vec<u8>>, BackendError> {
+            Ok(None)
+        }
+        async fn get_del_bytes(&self, _: &str) -> Result<Option<Vec<u8>>, BackendError> {
+            Ok(None)
+        }
+        async fn mget_bytes(&self, _: &[String]) -> Result<Vec<Option<Vec<u8>>>, BackendError> {
+            Ok(Vec::new())
+        }
+        async fn set_bytes(
+            &self,
+            _: &str,
+            _: &[u8],
+            _: RawTtl,
+            _: SetCondition,
+        ) -> Result<bool, BackendError> {
+            Ok(true)
+        }
+        async fn mset_bytes(&self, _: &[(String, Vec<u8>)]) -> Result<(), BackendError> {
+            Ok(())
+        }
+        async fn mset_with_ttl_bytes(
+            &self,
+            _: &[(String, Vec<u8>)],
+            _: RawTtl,
+        ) -> Result<(), BackendError> {
+            Ok(())
+        }
+        async fn del_keys(&self, _: &[String]) -> Result<u64, BackendError> {
+            Ok(0)
+        }
+        async fn exists_key(&self, _: &str) -> Result<bool, BackendError> {
+            Ok(false)
+        }
+        async fn pexpire_key(&self, _: &str, _: u64) -> Result<bool, BackendError> {
+            Ok(false)
+        }
+        async fn persist_key(&self, _: &str) -> Result<bool, BackendError> {
+            Ok(false)
+        }
+        async fn pttl_key(&self, _: &str) -> Result<i64, BackendError> {
+            Ok(-2)
+        }
+    }
+
+    let metric_exporter = InMemoryMetricExporter::default();
+    let meter_provider = SdkMeterProvider::builder()
+        .with_reader(PeriodicReader::builder(metric_exporter.clone()).build())
+        .build();
+
+    let span_exporter = InMemorySpanExporter::default();
+    let tracer_provider = SdkTracerProvider::builder()
+        .with_simple_exporter(span_exporter.clone())
+        .build();
+
+    // Intentionally leave base_attrs empty to exercise the zero-allocation metric fast path
+    let otel_cfg = OtelConfig::default()
+        .with_meter_provider(meter_provider.clone())
+        .with_tracer_provider(tracer_provider);
+    assert!(format!("{otel_cfg:?}").contains("OtelConfig"));
+
+    let saw_parent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let backend = SlowAndInspectingBackend {
+        stall: true,
+        saw_valid_parent_span: saw_parent.clone(),
+    };
+    let builder = Cache::builder(backend).otel(otel_cfg);
+    #[cfg(all(not(feature = "msgpack"), feature = "json"))]
+    let builder = builder.serializer(rediscache::serializer::JsonSerializer);
+    let cache = builder.build().unwrap();
+
+    // Cancel future mid-flight via timeout
+    let timed_out = tokio::time::timeout(Duration::from_millis(15), cache.get::<String>("k")).await;
+    assert!(timed_out.is_err());
+
+    // Backend observed active OTel parent span context
+    assert!(saw_parent.load(std::sync::atomic::Ordering::SeqCst));
+
+    // Metrics recorded cache.status = "cancelled"
+    meter_provider.force_flush().unwrap();
+    let metrics = metric_exporter.get_finished_metrics().unwrap();
+    assert_eq!(
+        find_f64_histogram_count(
+            &metrics,
+            "cache.operation.duration",
+            &[
+                ("cache.operation", Value::from("get")),
+                ("cache.status", Value::from("cancelled")),
+            ],
+        ),
+        Some(1)
+    );
+
+    // Span ended with Error("cancelled")
+    let spans = span_exporter.get_finished_spans().unwrap();
+    let cancelled_span = spans
+        .iter()
+        .find(|s| s.name == "cache.get")
+        .expect("cancelled cache.get span should be ended on drop");
+    assert!(matches!(
+        &cancelled_span.status,
+        Status::Error { description } if description == "cancelled"
+    ));
 }

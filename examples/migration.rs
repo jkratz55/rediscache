@@ -57,7 +57,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Old key written by v1 decodes transparently with zero cache flush!
     let decoded_old: Option<Session> = v2_cache.get("session:101").await?;
     assert_eq!(decoded_old.as_ref(), Some(&old_session));
-    println!("v2 transparently decoded v1 key session:101 (user_id={})", old_session.user_id);
+    println!(
+        "v2 transparently decoded v1 key session:101 (user_id={})",
+        old_session.user_id
+    );
 
     // New writes immediately use MsgPack + Zstd
     let new_session = Session {
@@ -78,7 +81,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let decoded_new: Option<Session> = v2_cache.get("session:202").await?;
     assert_eq!(decoded_new.as_ref(), Some(&new_session));
-    println!("v2 decoded new key session:202 (user_id={})", new_session.user_id);
+    println!(
+        "v2 decoded new key session:202 (user_id={})",
+        new_session.user_id
+    );
 
     Ok(())
 }

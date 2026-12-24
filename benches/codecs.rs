@@ -29,18 +29,18 @@ fn make_payload(target_bytes: usize) -> BenchPayload {
         id: 123_456_789,
         tenant: "acme-corp".to_string(),
         active: true,
-        tags: vec![
-            "cache".to_string(),
-            "redis".to_string(),
-            "rust".to_string(),
-        ],
+        tags: vec!["cache".to_string(), "redis".to_string(), "rust".to_string()],
         body,
     }
 }
 
 fn bench_serializers(c: &mut Criterion) {
     let mut group = c.benchmark_group("serializers");
-    let sizes = [("128B", 128usize), ("4KiB", 4 * 1024), ("128KiB", 128 * 1024)];
+    let sizes = [
+        ("128B", 128usize),
+        ("4KiB", 4 * 1024),
+        ("128KiB", 128 * 1024),
+    ];
 
     let msgpack_named = MsgPackSerializer::default();
     let msgpack_compact = MsgPackSerializer::compact();
@@ -94,7 +94,11 @@ fn bench_serializers(c: &mut Criterion) {
 
 fn bench_compression_codecs(c: &mut Criterion) {
     let mut group = c.benchmark_group("compression_codecs");
-    let sizes = [("128B", 128usize), ("4KiB", 4 * 1024), ("128KiB", 128 * 1024)];
+    let sizes = [
+        ("128B", 128usize),
+        ("4KiB", 4 * 1024),
+        ("128KiB", 128 * 1024),
+    ];
     let msgpack = MsgPackSerializer::default();
 
     let codecs: Vec<(&'static str, Box<dyn CompressionCodec>)> = vec![

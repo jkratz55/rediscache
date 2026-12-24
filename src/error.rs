@@ -49,7 +49,9 @@ pub enum BuildError {
     DuplicateCodecId(u8),
 
     /// No active serializer was configured and no default serializer feature is enabled.
-    #[error("no serializer configured; enable a serializer feature or register a custom serializer")]
+    #[error(
+        "no serializer configured; enable a serializer feature or register a custom serializer"
+    )]
     NoSerializerConfigured,
 
     /// `mget_batch_size` was configured with `0`.

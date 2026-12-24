@@ -46,9 +46,7 @@ async fn live_connection_manager_crud_ttl_getex_getdel_and_batch() {
         .expect("connect to Redis/Valkey/Dragonfly");
 
     let prefix = unique_prefix("conn_mgr");
-    let builder = Cache::builder(conn)
-        .key_prefix(prefix)
-        .mget_batch_size(2);
+    let builder = Cache::builder(conn).key_prefix(prefix).mget_batch_size(2);
     #[cfg(all(not(feature = "msgpack"), feature = "json"))]
     let builder = builder.serializer(rediscache::serializer::JsonSerializer);
     #[cfg(feature = "zstd")]
@@ -73,10 +71,7 @@ async fn live_connection_manager_crud_ttl_getex_getdel_and_batch() {
     };
 
     // SET with PX TTL + GET
-    cache
-        .set("u1", &p1, Duration::from_secs(30))
-        .await
-        .unwrap();
+    cache.set("u1", &p1, Duration::from_secs(30)).await.unwrap();
     assert_eq!(cache.get::<Profile>("u1").await.unwrap(), Some(p1.clone()));
     assert!(cache.exists("u1").await.unwrap());
     assert!(matches!(
@@ -97,12 +92,7 @@ async fn live_connection_manager_crud_ttl_getex_getdel_and_batch() {
             .await
             .unwrap()
     );
-    assert!(
-        cache
-            .set_if_present("u1", &p2, Ttl::Keep)
-            .await
-            .unwrap()
-    );
+    assert!(cache.set_if_present("u1", &p2, Ttl::Keep).await.unwrap());
     assert!(matches!(
         cache.ttl("u1").await.unwrap(),
         TtlStatus::ExpiresIn(d) if d > Duration::ZERO && d <= Duration::from_secs(30)
@@ -146,10 +136,7 @@ async fn live_connection_manager_crud_ttl_getex_getdel_and_batch() {
     let map: HashMap<String, u64> = cache.mget(&["b1", "b2", "b3", "missing"]).await.unwrap();
     assert_eq!(map.len(), 3);
     assert_eq!(map.get("b2"), Some(&200));
-    let ordered: Vec<Option<u64>> = cache
-        .mget_ordered(&["b3", "missing", "b1"])
-        .await
-        .unwrap();
+    let ordered: Vec<Option<u64>> = cache.mget_ordered(&["b3", "missing", "b1"]).await.unwrap();
     assert_eq!(ordered, vec![Some(300), None, Some(100)]);
 
     // Pipelined MSET with TTL

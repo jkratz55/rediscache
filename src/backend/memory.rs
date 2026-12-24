@@ -92,11 +92,7 @@ impl RedisBackend for InMemoryBackend {
         Ok(guard.get(key).map(|e| e.value.clone()))
     }
 
-    async fn get_ex_bytes(
-        &self,
-        key: &str,
-        ttl: RawTtl,
-    ) -> Result<Option<Vec<u8>>, BackendError> {
+    async fn get_ex_bytes(&self, key: &str, ttl: RawTtl) -> Result<Option<Vec<u8>>, BackendError> {
         let now = Instant::now();
         let mut guard = self.store.lock().expect("in-memory backend mutex poisoned");
         evict_if_expired(&mut guard, key, now);
@@ -297,13 +293,23 @@ mod tests {
         // Set with NX succeeds first time, fails second time
         assert!(
             backend
-                .set_bytes("k1", b"v1", RawTtl::DurationMs(10_000), SetCondition::IfAbsent)
+                .set_bytes(
+                    "k1",
+                    b"v1",
+                    RawTtl::DurationMs(10_000),
+                    SetCondition::IfAbsent
+                )
                 .await
                 .unwrap()
         );
         assert!(
             !backend
-                .set_bytes("k1", b"v2", RawTtl::DurationMs(10_000), SetCondition::IfAbsent)
+                .set_bytes(
+                    "k1",
+                    b"v2",
+                    RawTtl::DurationMs(10_000),
+                    SetCondition::IfAbsent
+                )
                 .await
                 .unwrap()
         );

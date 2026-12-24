@@ -2,13 +2,11 @@
 //! (`feature = "tracing"`).
 
 #[cfg(feature = "otel")]
-use opentelemetry::global::BoxedSpan;
-#[cfg(feature = "otel")]
-use opentelemetry::global::BoxedTracer;
-#[cfg(feature = "otel")]
-use opentelemetry::trace::{Span, SpanKind, Status, Tracer};
-#[cfg(feature = "otel")]
 use opentelemetry::KeyValue;
+#[cfg(feature = "otel")]
+use opentelemetry::global::{BoxedSpan, BoxedTracer};
+#[cfg(feature = "otel")]
+use opentelemetry::trace::{SpanKind, SpanRef, Status, Tracer};
 
 #[cfg(feature = "otel")]
 pub(crate) fn start_otel_span(
@@ -26,9 +24,7 @@ pub(crate) fn start_otel_span(
     if let Some(count) = key_count {
         attrs.push(KeyValue::new("cache.key_count", count as i64));
     }
-    if record_keys_in_spans
-        && let Some(k) = key
-    {
+    if record_keys_in_spans && let Some(k) = key {
         attrs.push(KeyValue::new("cache.key", k.to_string()));
     }
 
@@ -64,7 +60,7 @@ fn span_name_for_op(op: &'static str) -> &'static str {
 }
 
 #[cfg(feature = "otel")]
-pub(crate) fn record_span_error(span: &mut BoxedSpan, err: &crate::error::Error) {
+pub(crate) fn record_span_error(span: SpanRef<'_>, err: &crate::error::Error) {
     let msg = err.to_string();
     span.add_event(
         "exception",

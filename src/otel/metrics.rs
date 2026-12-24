@@ -1,7 +1,7 @@
 //! OpenTelemetry metrics instruments and recording helpers.
 
-use opentelemetry::metrics::{Counter, Histogram, Meter};
 use opentelemetry::KeyValue;
+use opentelemetry::metrics::{Counter, Histogram, Meter};
 
 /// Holds all OpenTelemetry metric instruments for a [`crate::Cache`] instance.
 pub(crate) struct OtelMetrics {
@@ -69,19 +69,28 @@ impl OtelMetrics {
         }
     }
 
-    fn with_attrs<const N: usize>(&self, extra: [KeyValue; N]) -> Vec<KeyValue> {
-        let mut attrs = Vec::with_capacity(self.base_attrs.len() + N);
-        attrs.extend_from_slice(&self.base_attrs);
-        attrs.extend(extra);
-        attrs
+    /// Pass stack-allocated attributes directly when `base_attrs` is empty (zero heap allocation);
+    /// otherwise combine with static `base_attrs` once.
+    #[inline]
+    fn with_attrs<const N: usize>(&self, extra: [KeyValue; N], f: impl FnOnce(&[KeyValue])) {
+        if self.base_attrs.is_empty() {
+            f(&extra);
+        } else {
+            let mut attrs = Vec::with_capacity(self.base_attrs.len() + N);
+            attrs.extend_from_slice(&self.base_attrs);
+            attrs.extend(extra);
+            f(&attrs);
+        }
     }
 
     pub(crate) fn record_lookup(&self, op: &'static str, hit: bool) {
-        let attrs = self.with_attrs([
-            KeyValue::new("cache.hit", hit),
-            KeyValue::new("cache.operation", op),
-        ]);
-        self.lookups.add(1, &attrs);
+        self.with_attrs(
+            [
+                KeyValue::new("cache.hit", hit),
+                KeyValue::new("cache.operation", op),
+            ],
+            |attrs| self.lookups.add(1, attrs),
+        );
     }
 
     pub(crate) fn record_operation_duration(
@@ -90,11 +99,13 @@ impl OtelMetrics {
         status: &'static str,
         duration_secs: f64,
     ) {
-        let attrs = self.with_attrs([
-            KeyValue::new("cache.operation", op),
-            KeyValue::new("cache.status", status),
-        ]);
-        self.operation_duration.record(duration_secs, &attrs);
+        self.with_attrs(
+            [
+                KeyValue::new("cache.operation", op),
+                KeyValue::new("cache.status", status),
+            ],
+            |attrs| self.operation_duration.record(duration_secs, attrs),
+        );
     }
 
     pub(crate) fn record_serialization_duration(
@@ -103,11 +114,13 @@ impl OtelMetrics {
         direction: &'static str,
         duration_secs: f64,
     ) {
-        let attrs = self.with_attrs([
-            KeyValue::new("cache.serializer", serializer),
-            KeyValue::new("cache.direction", direction),
-        ]);
-        self.serialization_duration.record(duration_secs, &attrs);
+        self.with_attrs(
+            [
+                KeyValue::new("cache.serializer", serializer),
+                KeyValue::new("cache.direction", direction),
+            ],
+            |attrs| self.serialization_duration.record(duration_secs, attrs),
+        );
     }
 
     pub(crate) fn record_serialization_error(
@@ -115,11 +128,13 @@ impl OtelMetrics {
         serializer: &'static str,
         direction: &'static str,
     ) {
-        let attrs = self.with_attrs([
-            KeyValue::new("cache.serializer", serializer),
-            KeyValue::new("cache.direction", direction),
-        ]);
-        self.serialization_errors.add(1, &attrs);
+        self.with_attrs(
+            [
+                KeyValue::new("cache.serializer", serializer),
+                KeyValue::new("cache.direction", direction),
+            ],
+            |attrs| self.serialization_errors.add(1, attrs),
+        );
     }
 
     pub(crate) fn record_compression_duration(
@@ -128,11 +143,13 @@ impl OtelMetrics {
         direction: &'static str,
         duration_secs: f64,
     ) {
-        let attrs = self.with_attrs([
-            KeyValue::new("cache.codec", codec),
-            KeyValue::new("cache.direction", direction),
-        ]);
-        self.compression_duration.record(duration_secs, &attrs);
+        self.with_attrs(
+            [
+                KeyValue::new("cache.codec", codec),
+                KeyValue::new("cache.direction", direction),
+            ],
+            |attrs| self.compression_duration.record(duration_secs, attrs),
+        );
     }
 
     pub(crate) fn record_compression_error(
@@ -141,12 +158,14 @@ impl OtelMetrics {
         direction: &'static str,
         error_type: &'static str,
     ) {
-        let attrs = self.with_attrs([
-            KeyValue::new("cache.codec", codec),
-            KeyValue::new("cache.direction", direction),
-            KeyValue::new("error.type", error_type),
-        ]);
-        self.compression_errors.add(1, &attrs);
+        self.with_attrs(
+            [
+                KeyValue::new("cache.codec", codec),
+                KeyValue::new("cache.direction", direction),
+                KeyValue::new("error.type", error_type),
+            ],
+            |attrs| self.compression_errors.add(1, attrs),
+        );
     }
 
     pub(crate) fn record_value_size(
@@ -156,12 +175,14 @@ impl OtelMetrics {
         direction: &'static str,
         size: u64,
     ) {
-        let attrs = self.with_attrs([
-            KeyValue::new("cache.serializer", serializer),
-            KeyValue::new("cache.codec", codec),
-            KeyValue::new("cache.direction", direction),
-        ]);
-        self.value_size.record(size, &attrs);
+        self.with_attrs(
+            [
+                KeyValue::new("cache.serializer", serializer),
+                KeyValue::new("cache.codec", codec),
+                KeyValue::new("cache.direction", direction),
+            ],
+            |attrs| self.value_size.record(size, attrs),
+        );
     }
 
     pub(crate) fn record_serialized_size(
@@ -170,15 +191,18 @@ impl OtelMetrics {
         direction: &'static str,
         size: u64,
     ) {
-        let attrs = self.with_attrs([
-            KeyValue::new("cache.serializer", serializer),
-            KeyValue::new("cache.direction", direction),
-        ]);
-        self.serialized_size.record(size, &attrs);
+        self.with_attrs(
+            [
+                KeyValue::new("cache.serializer", serializer),
+                KeyValue::new("cache.direction", direction),
+            ],
+            |attrs| self.serialized_size.record(size, attrs),
+        );
     }
 
     pub(crate) fn record_decode_error(&self, reason: &'static str) {
-        let attrs = self.with_attrs([KeyValue::new("cache.decode.reason", reason)]);
-        self.decode_errors.add(1, &attrs);
+        self.with_attrs([KeyValue::new("cache.decode.reason", reason)], |attrs| {
+            self.decode_errors.add(1, attrs)
+        });
     }
 }

@@ -10,18 +10,21 @@ pub(crate) mod metrics;
 pub(crate) mod tracing_bridge;
 
 #[cfg(feature = "otel")]
+use std::fmt;
+use std::future::Future;
+#[cfg(feature = "otel")]
 use std::sync::Arc;
 #[cfg(feature = "otel")]
 use std::time::Instant;
 
 #[cfg(feature = "otel")]
-use opentelemetry::global::{BoxedSpan, BoxedTracer, ObjectSafeTracerProvider};
+use opentelemetry::global::{BoxedTracer, ObjectSafeTracerProvider};
 #[cfg(feature = "otel")]
 use opentelemetry::metrics::MeterProvider;
 #[cfg(feature = "otel")]
-use opentelemetry::trace::Span;
+use opentelemetry::trace::{FutureExt as OtelFutureExt, Status, TraceContextExt};
 #[cfg(feature = "otel")]
-use opentelemetry::{InstrumentationScope, KeyValue};
+use opentelemetry::{Context, InstrumentationScope, KeyValue};
 
 use crate::error::Error;
 
@@ -35,6 +38,20 @@ pub struct OtelConfig {
     tracing_enabled: bool,
     record_keys_in_spans: bool,
     attributes: Vec<KeyValue>,
+}
+
+#[cfg(feature = "otel")]
+impl fmt::Debug for OtelConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OtelConfig")
+            .field("custom_meter_provider", &self.meter_provider.is_some())
+            .field("custom_tracer_provider", &self.tracer_provider.is_some())
+            .field("metrics_enabled", &self.metrics_enabled)
+            .field("tracing_enabled", &self.tracing_enabled)
+            .field("record_keys_in_spans", &self.record_keys_in_spans)
+            .field("attributes", &self.attributes)
+            .finish()
+    }
 }
 
 #[cfg(feature = "otel")]
@@ -162,6 +179,7 @@ pub(crate) enum Observer {
     Otel(Arc<OtelObserver>),
 }
 
+/// Per-operation guard that tracks duration, span attributes, and cancellation via [`Drop`].
 pub(crate) struct OpGuard {
     #[cfg(feature = "otel")]
     op: &'static str,
@@ -170,9 +188,11 @@ pub(crate) struct OpGuard {
     #[cfg(feature = "otel")]
     otel: Option<Arc<OtelObserver>>,
     #[cfg(feature = "otel")]
-    otel_span: Option<BoxedSpan>,
+    otel_cx: Option<Context>,
     #[cfg(feature = "tracing")]
     tracing_span: tracing::Span,
+    #[cfg(any(feature = "otel", feature = "tracing"))]
+    finished: bool,
 }
 
 impl Observer {
@@ -199,21 +219,22 @@ impl Observer {
         let _ = key;
 
         #[cfg(feature = "otel")]
-        let (start, otel, otel_span) = match self {
+        let (start, otel, otel_cx) = match self {
             Self::Noop => (None, None, None),
             Self::Otel(obs) => {
                 let start = obs.metrics.as_ref().map(|_| Instant::now());
-                let span = obs.tracer.as_ref().map(|tracer| {
-                    tracing_bridge::start_otel_span(
+                let cx = obs.tracer.as_ref().map(|tracer| {
+                    let span = tracing_bridge::start_otel_span(
                         tracer,
                         op,
                         key,
                         key_count,
                         obs.record_keys_in_spans,
                         &obs.base_attrs,
-                    )
+                    );
+                    Context::current_with_span(span)
                 });
-                (start, Some(obs.clone()), span)
+                (start, Some(obs.clone()), cx)
             }
         };
 
@@ -225,9 +246,53 @@ impl Observer {
             #[cfg(feature = "otel")]
             otel,
             #[cfg(feature = "otel")]
-            otel_span,
+            otel_cx,
             #[cfg(feature = "tracing")]
             tracing_span: tracing_bridge::start_tracing_span(op, key_count),
+            #[cfg(any(feature = "otel", feature = "tracing"))]
+            finished: false,
+        }
+    }
+
+    /// Execute an async cache operation with proper async span propagation for both
+    /// `tracing::Instrument` (when `feature = "tracing"`) and OpenTelemetry `Context`
+    /// (when `feature = "otel"`), plus cancellation tracking via [`OpGuard`]'s `Drop` impl.
+    pub(crate) async fn observe<F, Fut, T>(
+        &self,
+        op: &'static str,
+        key: Option<&str>,
+        key_count: Option<usize>,
+        f: F,
+    ) -> T
+    where
+        F: FnOnce(OpGuard) -> Fut,
+        Fut: Future<Output = T>,
+    {
+        let guard = self.start_operation(op, key, key_count);
+
+        #[cfg(feature = "tracing")]
+        let tracing_span = guard.tracing_span.clone();
+
+        #[cfg(feature = "otel")]
+        let otel_cx = guard.otel_cx.clone();
+
+        let fut = f(guard);
+
+        #[cfg(feature = "tracing")]
+        let fut = tracing::Instrument::instrument(fut, tracing_span);
+
+        #[cfg(feature = "otel")]
+        {
+            if let Some(cx) = otel_cx {
+                fut.with_context(cx).await
+            } else {
+                fut.await
+            }
+        }
+
+        #[cfg(not(feature = "otel"))]
+        {
+            fut.await
         }
     }
 
@@ -373,8 +438,9 @@ impl OpGuard {
         let _ = serializer;
 
         #[cfg(feature = "otel")]
-        if let Some(span) = &mut self.otel_span {
-            span.set_attribute(KeyValue::new("cache.serializer", serializer));
+        if let Some(cx) = &self.otel_cx {
+            cx.span()
+                .set_attribute(KeyValue::new("cache.serializer", serializer));
         }
         #[cfg(feature = "tracing")]
         self.tracing_span.record("cache.serializer", serializer);
@@ -386,8 +452,8 @@ impl OpGuard {
         let _ = codec;
 
         #[cfg(feature = "otel")]
-        if let Some(span) = &mut self.otel_span {
-            span.set_attribute(KeyValue::new("cache.codec", codec));
+        if let Some(cx) = &self.otel_cx {
+            cx.span().set_attribute(KeyValue::new("cache.codec", codec));
         }
         #[cfg(feature = "tracing")]
         self.tracing_span.record("cache.codec", codec);
@@ -399,8 +465,8 @@ impl OpGuard {
         let _ = hit;
 
         #[cfg(feature = "otel")]
-        if let Some(span) = &mut self.otel_span {
-            span.set_attribute(KeyValue::new("cache.hit", hit));
+        if let Some(cx) = &self.otel_cx {
+            cx.span().set_attribute(KeyValue::new("cache.hit", hit));
         }
         #[cfg(feature = "tracing")]
         self.tracing_span.record("cache.hit", hit);
@@ -412,8 +478,9 @@ impl OpGuard {
         let _ = count;
 
         #[cfg(feature = "otel")]
-        if let Some(span) = &mut self.otel_span {
-            span.set_attribute(KeyValue::new("cache.key_count", count as i64));
+        if let Some(cx) = &self.otel_cx {
+            cx.span()
+                .set_attribute(KeyValue::new("cache.key_count", count as i64));
         }
         #[cfg(feature = "tracing")]
         self.tracing_span.record("cache.key_count", count as u64);
@@ -425,7 +492,8 @@ impl OpGuard {
         let _ = (wire_size, serialized_size);
 
         #[cfg(feature = "otel")]
-        if let Some(span) = &mut self.otel_span {
+        if let Some(cx) = &self.otel_cx {
+            let span = cx.span();
             span.set_attribute(KeyValue::new("cache.value.size", wire_size as i64));
             span.set_attribute(KeyValue::new(
                 "cache.value.serialized_size",
@@ -441,16 +509,21 @@ impl OpGuard {
     }
 
     #[inline]
-    pub(crate) fn finish_ok(self) {
+    #[allow(unused_mut)]
+    pub(crate) fn finish_ok(mut self) {
+        #[cfg(any(feature = "otel", feature = "tracing"))]
+        {
+            self.finished = true;
+        }
         #[cfg(feature = "otel")]
         {
-            if let (Some(start), Some(obs)) = (self.start, &self.otel)
+            if let (Some(start), Some(obs)) = (self.start.take(), &self.otel)
                 && let Some(m) = &obs.metrics
             {
                 m.record_operation_duration(self.op, "ok", start.elapsed().as_secs_f64());
             }
-            if let Some(mut span) = self.otel_span {
-                span.end();
+            if let Some(cx) = self.otel_cx.take() {
+                cx.span().end();
             }
         }
         #[cfg(feature = "tracing")]
@@ -458,23 +531,52 @@ impl OpGuard {
     }
 
     #[inline]
-    pub(crate) fn finish_err(self, err: &Error) {
+    #[allow(unused_mut)]
+    pub(crate) fn finish_err(mut self, err: &Error) {
         #[cfg(not(feature = "otel"))]
         let _ = err;
 
+        #[cfg(any(feature = "otel", feature = "tracing"))]
+        {
+            self.finished = true;
+        }
         #[cfg(feature = "otel")]
         {
-            if let (Some(start), Some(obs)) = (self.start, &self.otel)
+            if let (Some(start), Some(obs)) = (self.start.take(), &self.otel)
                 && let Some(m) = &obs.metrics
             {
                 m.record_operation_duration(self.op, "error", start.elapsed().as_secs_f64());
             }
-            if let Some(mut span) = self.otel_span {
-                tracing_bridge::record_span_error(&mut span, err);
-                span.end();
+            if let Some(cx) = self.otel_cx.take() {
+                tracing_bridge::record_span_error(cx.span(), err);
+                cx.span().end();
             }
         }
         #[cfg(feature = "tracing")]
         self.tracing_span.record("cache.status", "error");
+    }
+}
+
+#[cfg(any(feature = "otel", feature = "tracing"))]
+impl Drop for OpGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        #[cfg(feature = "otel")]
+        {
+            if let (Some(start), Some(obs)) = (self.start.take(), &self.otel)
+                && let Some(m) = &obs.metrics
+            {
+                m.record_operation_duration(self.op, "cancelled", start.elapsed().as_secs_f64());
+            }
+            if let Some(cx) = self.otel_cx.take() {
+                let span = cx.span();
+                span.set_status(Status::error("cancelled"));
+                span.end();
+            }
+        }
+        #[cfg(feature = "tracing")]
+        self.tracing_span.record("cache.status", "cancelled");
     }
 }

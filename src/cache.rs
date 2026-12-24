@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -60,6 +61,27 @@ pub struct Cache<B = redis::aio::ConnectionManager> {
 pub struct Cache<B> {
     backend: B,
     inner: Arc<CacheInner>,
+}
+
+impl<B> fmt::Debug for Cache<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ser_name = self.inner.serializers[self.inner.active_serializer_id.as_u8() as usize]
+            .as_ref()
+            .map(|s| s.name());
+        let codec_name = self.inner.codecs[self.inner.active_codec_id.as_u8() as usize]
+            .as_ref()
+            .map(|c| c.name());
+        let mut s = f.debug_struct("Cache");
+        s.field("backend", &std::any::type_name::<B>())
+            .field("active_serializer", &ser_name)
+            .field("active_codec", &codec_name)
+            .field("min_compress_size", &self.inner.min_compress_size);
+        #[cfg(feature = "tokio")]
+        s.field("blocking_threshold", &self.inner.blocking_threshold);
+        s.field("key_prefix", &self.inner.key_prefix)
+            .field("mget_batch_size", &self.inner.mget_batch_size)
+            .finish()
+    }
 }
 
 struct EncodedPayload {
@@ -393,44 +415,48 @@ impl<B: RedisBackend> Cache<B> {
     /// Fetch and decode a value by key. Returns `Ok(None)` on cache miss.
     pub async fn get<T: DeserializeOwned>(&self, key: impl AsRef<str>) -> Result<Option<T>, Error> {
         let key_str = key.as_ref();
-        let mut guard = self
-            .inner
+        self.inner
             .observer
-            .start_operation("get", Some(key_str), None);
-        let full_key = self.format_key(key_str);
+            .observe("get", Some(key_str), None, |mut guard| async move {
+                let full_key = self.format_key(key_str);
 
-        let raw = match self.backend.get_bytes(&full_key).await {
-            Ok(v) => v,
-            Err(err) => {
-                let err = Error::Backend(err);
-                guard.finish_err(&err);
-                return Err(err);
-            }
-        };
+                let raw = match self.backend.get_bytes(&full_key).await {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let err = Error::Backend(err);
+                        guard.finish_err(&err);
+                        return Err(err);
+                    }
+                };
 
-        let Some(raw) = raw else {
-            self.inner.observer.record_lookup("get", false);
-            guard.set_hit(false);
-            guard.finish_ok();
-            return Ok(None);
-        };
+                let Some(raw) = raw else {
+                    self.inner.observer.record_lookup("get", false);
+                    guard.set_hit(false);
+                    guard.finish_ok();
+                    return Ok(None);
+                };
 
-        self.inner.observer.record_lookup("get", true);
-        guard.set_hit(true);
+                self.inner.observer.record_lookup("get", true);
+                guard.set_hit(true);
 
-        match self.decode_value::<T>(raw).await {
-            Ok(decoded) => {
-                guard.set_serializer(decoded.serializer_name);
-                guard.set_codec(decoded.codec_name);
-                guard.set_value_sizes(decoded.wire_len as u64, decoded.serialized_len as u64);
-                guard.finish_ok();
-                Ok(Some(decoded.value))
-            }
-            Err(err) => {
-                guard.finish_err(&err);
-                Err(err)
-            }
-        }
+                match self.decode_value::<T>(raw).await {
+                    Ok(decoded) => {
+                        guard.set_serializer(decoded.serializer_name);
+                        guard.set_codec(decoded.codec_name);
+                        guard.set_value_sizes(
+                            decoded.wire_len as u64,
+                            decoded.serialized_len as u64,
+                        );
+                        guard.finish_ok();
+                        Ok(Some(decoded.value))
+                    }
+                    Err(err) => {
+                        guard.finish_err(&err);
+                        Err(err)
+                    }
+                }
+            })
+            .await
     }
 
     /// Atomically fetch a value and update its expiration (`GETEX`).
@@ -443,52 +469,61 @@ impl<B: RedisBackend> Cache<B> {
         ttl: impl Into<Ttl>,
     ) -> Result<Option<T>, Error> {
         let key_str = key.as_ref();
-        let mut guard =
-            self.inner
-                .observer
-                .start_operation("get_and_expire", Some(key_str), None);
+        let ttl = ttl.into();
+        self.inner
+            .observer
+            .observe(
+                "get_and_expire",
+                Some(key_str),
+                None,
+                |mut guard| async move {
+                    let raw_ttl = match ttl.to_raw_ttl(false) {
+                        Ok(t) => t,
+                        Err(err) => {
+                            guard.finish_err(&err);
+                            return Err(err);
+                        }
+                    };
 
-        let raw_ttl = match ttl.into().to_raw_ttl(false) {
-            Ok(t) => t,
-            Err(err) => {
-                guard.finish_err(&err);
-                return Err(err);
-            }
-        };
+                    let full_key = self.format_key(key_str);
+                    let raw = match self.backend.get_ex_bytes(&full_key, raw_ttl).await {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let err = Error::Backend(err);
+                            guard.finish_err(&err);
+                            return Err(err);
+                        }
+                    };
 
-        let full_key = self.format_key(key_str);
-        let raw = match self.backend.get_ex_bytes(&full_key, raw_ttl).await {
-            Ok(v) => v,
-            Err(err) => {
-                let err = Error::Backend(err);
-                guard.finish_err(&err);
-                return Err(err);
-            }
-        };
+                    let Some(raw) = raw else {
+                        self.inner.observer.record_lookup("get_and_expire", false);
+                        guard.set_hit(false);
+                        guard.finish_ok();
+                        return Ok(None);
+                    };
 
-        let Some(raw) = raw else {
-            self.inner.observer.record_lookup("get_and_expire", false);
-            guard.set_hit(false);
-            guard.finish_ok();
-            return Ok(None);
-        };
+                    self.inner.observer.record_lookup("get_and_expire", true);
+                    guard.set_hit(true);
 
-        self.inner.observer.record_lookup("get_and_expire", true);
-        guard.set_hit(true);
-
-        match self.decode_value::<T>(raw).await {
-            Ok(decoded) => {
-                guard.set_serializer(decoded.serializer_name);
-                guard.set_codec(decoded.codec_name);
-                guard.set_value_sizes(decoded.wire_len as u64, decoded.serialized_len as u64);
-                guard.finish_ok();
-                Ok(Some(decoded.value))
-            }
-            Err(err) => {
-                guard.finish_err(&err);
-                Err(err)
-            }
-        }
+                    match self.decode_value::<T>(raw).await {
+                        Ok(decoded) => {
+                            guard.set_serializer(decoded.serializer_name);
+                            guard.set_codec(decoded.codec_name);
+                            guard.set_value_sizes(
+                                decoded.wire_len as u64,
+                                decoded.serialized_len as u64,
+                            );
+                            guard.finish_ok();
+                            Ok(Some(decoded.value))
+                        }
+                        Err(err) => {
+                            guard.finish_err(&err);
+                            Err(err)
+                        }
+                    }
+                },
+            )
+            .await
     }
 
     /// Atomically fetch and delete a value (`GETDEL`).
@@ -497,44 +532,48 @@ impl<B: RedisBackend> Cache<B> {
         key: impl AsRef<str>,
     ) -> Result<Option<T>, Error> {
         let key_str = key.as_ref();
-        let mut guard = self
-            .inner
+        self.inner
             .observer
-            .start_operation("get_del", Some(key_str), None);
-        let full_key = self.format_key(key_str);
+            .observe("get_del", Some(key_str), None, |mut guard| async move {
+                let full_key = self.format_key(key_str);
 
-        let raw = match self.backend.get_del_bytes(&full_key).await {
-            Ok(v) => v,
-            Err(err) => {
-                let err = Error::Backend(err);
-                guard.finish_err(&err);
-                return Err(err);
-            }
-        };
+                let raw = match self.backend.get_del_bytes(&full_key).await {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let err = Error::Backend(err);
+                        guard.finish_err(&err);
+                        return Err(err);
+                    }
+                };
 
-        let Some(raw) = raw else {
-            self.inner.observer.record_lookup("get_del", false);
-            guard.set_hit(false);
-            guard.finish_ok();
-            return Ok(None);
-        };
+                let Some(raw) = raw else {
+                    self.inner.observer.record_lookup("get_del", false);
+                    guard.set_hit(false);
+                    guard.finish_ok();
+                    return Ok(None);
+                };
 
-        self.inner.observer.record_lookup("get_del", true);
-        guard.set_hit(true);
+                self.inner.observer.record_lookup("get_del", true);
+                guard.set_hit(true);
 
-        match self.decode_value::<T>(raw).await {
-            Ok(decoded) => {
-                guard.set_serializer(decoded.serializer_name);
-                guard.set_codec(decoded.codec_name);
-                guard.set_value_sizes(decoded.wire_len as u64, decoded.serialized_len as u64);
-                guard.finish_ok();
-                Ok(Some(decoded.value))
-            }
-            Err(err) => {
-                guard.finish_err(&err);
-                Err(err)
-            }
-        }
+                match self.decode_value::<T>(raw).await {
+                    Ok(decoded) => {
+                        guard.set_serializer(decoded.serializer_name);
+                        guard.set_codec(decoded.codec_name);
+                        guard.set_value_sizes(
+                            decoded.wire_len as u64,
+                            decoded.serialized_len as u64,
+                        );
+                        guard.finish_ok();
+                        Ok(Some(decoded.value))
+                    }
+                    Err(err) => {
+                        guard.finish_err(&err);
+                        Err(err)
+                    }
+                }
+            })
+            .await
     }
 
     async fn fetch_mget_raw<K: AsRef<str>>(
@@ -571,47 +610,47 @@ impl<B: RedisBackend> Cache<B> {
         &self,
         keys: &[K],
     ) -> Result<HashMap<String, T>, Error> {
-        let guard = self
-            .inner
+        self.inner
             .observer
-            .start_operation("mget", None, Some(keys.len()));
-
-        if keys.is_empty() {
-            guard.finish_ok();
-            return Ok(HashMap::new());
-        }
-
-        let raws = match self.fetch_mget_raw(keys).await {
-            Ok(v) => v,
-            Err(err) => {
-                guard.finish_err(&err);
-                return Err(err);
-            }
-        };
-
-        let mut results = HashMap::with_capacity(keys.len());
-        for (key, maybe_raw) in keys.iter().zip(raws) {
-            match maybe_raw {
-                None => {
-                    self.inner.observer.record_lookup("mget", false);
+            .observe("mget", None, Some(keys.len()), |guard| async move {
+                if keys.is_empty() {
+                    guard.finish_ok();
+                    return Ok(HashMap::new());
                 }
-                Some(raw) => {
-                    self.inner.observer.record_lookup("mget", true);
-                    match self.decode_value::<T>(raw).await {
-                        Ok(decoded) => {
-                            results.insert(key.as_ref().to_string(), decoded.value);
+
+                let raws = match self.fetch_mget_raw(keys).await {
+                    Ok(v) => v,
+                    Err(err) => {
+                        guard.finish_err(&err);
+                        return Err(err);
+                    }
+                };
+
+                let mut results = HashMap::with_capacity(keys.len());
+                for (key, maybe_raw) in keys.iter().zip(raws) {
+                    match maybe_raw {
+                        None => {
+                            self.inner.observer.record_lookup("mget", false);
                         }
-                        Err(err) => {
-                            guard.finish_err(&err);
-                            return Err(err);
+                        Some(raw) => {
+                            self.inner.observer.record_lookup("mget", true);
+                            match self.decode_value::<T>(raw).await {
+                                Ok(decoded) => {
+                                    results.insert(key.as_ref().to_string(), decoded.value);
+                                }
+                                Err(err) => {
+                                    guard.finish_err(&err);
+                                    return Err(err);
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
 
-        guard.finish_ok();
-        Ok(results)
+                guard.finish_ok();
+                Ok(results)
+            })
+            .await
     }
 
     /// Fetch multiple keys preserving input order (`None` for misses, avoiding key cloning).
@@ -622,46 +661,46 @@ impl<B: RedisBackend> Cache<B> {
         &self,
         keys: &[K],
     ) -> Result<Vec<Option<T>>, Error> {
-        let guard =
-            self.inner
-                .observer
-                .start_operation("mget_ordered", None, Some(keys.len()));
-
-        if keys.is_empty() {
-            guard.finish_ok();
-            return Ok(Vec::new());
-        }
-
-        let raws = match self.fetch_mget_raw(keys).await {
-            Ok(v) => v,
-            Err(err) => {
-                guard.finish_err(&err);
-                return Err(err);
-            }
-        };
-
-        let mut results = Vec::with_capacity(keys.len());
-        for maybe_raw in raws {
-            match maybe_raw {
-                None => {
-                    self.inner.observer.record_lookup("mget_ordered", false);
-                    results.push(None);
+        self.inner
+            .observer
+            .observe("mget_ordered", None, Some(keys.len()), |guard| async move {
+                if keys.is_empty() {
+                    guard.finish_ok();
+                    return Ok(Vec::new());
                 }
-                Some(raw) => {
-                    self.inner.observer.record_lookup("mget_ordered", true);
-                    match self.decode_value::<T>(raw).await {
-                        Ok(decoded) => results.push(Some(decoded.value)),
-                        Err(err) => {
-                            guard.finish_err(&err);
-                            return Err(err);
+
+                let raws = match self.fetch_mget_raw(keys).await {
+                    Ok(v) => v,
+                    Err(err) => {
+                        guard.finish_err(&err);
+                        return Err(err);
+                    }
+                };
+
+                let mut results = Vec::with_capacity(keys.len());
+                for maybe_raw in raws {
+                    match maybe_raw {
+                        None => {
+                            self.inner.observer.record_lookup("mget_ordered", false);
+                            results.push(None);
+                        }
+                        Some(raw) => {
+                            self.inner.observer.record_lookup("mget_ordered", true);
+                            match self.decode_value::<T>(raw).await {
+                                Ok(decoded) => results.push(Some(decoded.value)),
+                                Err(err) => {
+                                    guard.finish_err(&err);
+                                    return Err(err);
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
 
-        guard.finish_ok();
-        Ok(results)
+                guard.finish_ok();
+                Ok(results)
+            })
+            .await
     }
 
     // --- Writes ---
@@ -674,43 +713,47 @@ impl<B: RedisBackend> Cache<B> {
         ttl: Ttl,
         cond: SetCondition,
     ) -> Result<bool, Error> {
-        let mut guard = self.inner.observer.start_operation(op, Some(key), None);
-        let raw_ttl = match ttl.to_raw_ttl(true) {
-            Ok(t) => t,
-            Err(err) => {
-                guard.finish_err(&err);
-                return Err(err);
-            }
-        };
+        self.inner
+            .observer
+            .observe(op, Some(key), None, |mut guard| async move {
+                let raw_ttl = match ttl.to_raw_ttl(true) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        guard.finish_err(&err);
+                        return Err(err);
+                    }
+                };
 
-        let encoded = match self.encode_value(value).await {
-            Ok(e) => e,
-            Err(err) => {
-                guard.finish_err(&err);
-                return Err(err);
-            }
-        };
+                let encoded = match self.encode_value(value).await {
+                    Ok(e) => e,
+                    Err(err) => {
+                        guard.finish_err(&err);
+                        return Err(err);
+                    }
+                };
 
-        guard.set_serializer(encoded.serializer_name);
-        guard.set_codec(encoded.codec_name);
-        guard.set_value_sizes(encoded.wire.len() as u64, encoded.serialized_len as u64);
+                guard.set_serializer(encoded.serializer_name);
+                guard.set_codec(encoded.codec_name);
+                guard.set_value_sizes(encoded.wire.len() as u64, encoded.serialized_len as u64);
 
-        let full_key = self.format_key(key);
-        match self
-            .backend
-            .set_bytes(&full_key, &encoded.wire, raw_ttl, cond)
+                let full_key = self.format_key(key);
+                match self
+                    .backend
+                    .set_bytes(&full_key, &encoded.wire, raw_ttl, cond)
+                    .await
+                {
+                    Ok(written) => {
+                        guard.finish_ok();
+                        Ok(written)
+                    }
+                    Err(err) => {
+                        let err = Error::Backend(err);
+                        guard.finish_err(&err);
+                        Err(err)
+                    }
+                }
+            })
             .await
-        {
-            Ok(written) => {
-                guard.finish_ok();
-                Ok(written)
-            }
-            Err(err) => {
-                let err = Error::Backend(err);
-                guard.finish_err(&err);
-                Err(err)
-            }
-        }
     }
 
     /// Encode and store a value with the given TTL (`SET`).
@@ -762,50 +805,50 @@ impl<B: RedisBackend> Cache<B> {
     /// Atomically set multiple key-value pairs without TTL (`MSET`).
     ///
     /// Accepts `HashMap`, `&[(K, &V)]`, `Vec<(K, V)>`, or any `IntoIterator<Item = (K, V)>`.
-    pub async fn mset<K, V>(
-        &self,
-        entries: impl IntoIterator<Item = (K, V)>,
-    ) -> Result<(), Error>
+    pub async fn mset<K, V>(&self, entries: impl IntoIterator<Item = (K, V)>) -> Result<(), Error>
     where
         K: AsRef<str>,
         V: Serialize,
     {
-        let iter = entries.into_iter();
-        let (lower, _) = iter.size_hint();
-        let mut encoded_entries = Vec::with_capacity(lower);
+        self.inner
+            .observer
+            .observe("mset", None, None, |mut guard| async move {
+                let iter = entries.into_iter();
+                let (lower, _) = iter.size_hint();
+                let mut encoded_entries = Vec::with_capacity(lower);
 
-        let mut guard = self.inner.observer.start_operation("mset", None, None);
-
-        for (key, value) in iter {
-            let encoded = match self.encode_value(&value).await {
-                Ok(e) => e,
-                Err(err) => {
-                    guard.finish_err(&err);
-                    return Err(err);
+                for (key, value) in iter {
+                    let encoded = match self.encode_value(&value).await {
+                        Ok(e) => e,
+                        Err(err) => {
+                            guard.finish_err(&err);
+                            return Err(err);
+                        }
+                    };
+                    let full_key = self.format_key(key.as_ref()).into_owned();
+                    encoded_entries.push((full_key, encoded.wire));
                 }
-            };
-            let full_key = self.format_key(key.as_ref()).into_owned();
-            encoded_entries.push((full_key, encoded.wire));
-        }
 
-        guard.set_key_count(encoded_entries.len());
+                guard.set_key_count(encoded_entries.len());
 
-        if encoded_entries.is_empty() {
-            guard.finish_ok();
-            return Ok(());
-        }
+                if encoded_entries.is_empty() {
+                    guard.finish_ok();
+                    return Ok(());
+                }
 
-        match self.backend.mset_bytes(&encoded_entries).await {
-            Ok(()) => {
-                guard.finish_ok();
-                Ok(())
-            }
-            Err(err) => {
-                let err = Error::Backend(err);
-                guard.finish_err(&err);
-                Err(err)
-            }
-        }
+                match self.backend.mset_bytes(&encoded_entries).await {
+                    Ok(()) => {
+                        guard.finish_ok();
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let err = Error::Backend(err);
+                        guard.finish_err(&err);
+                        Err(err)
+                    }
+                }
+            })
+            .await
     }
 
     /// Set multiple key-value pairs with a shared TTL using a Redis pipeline (`SET ... PX`).
@@ -821,57 +864,58 @@ impl<B: RedisBackend> Cache<B> {
         K: AsRef<str>,
         V: Serialize,
     {
-        let mut guard = self
-            .inner
+        let ttl = ttl.into();
+        self.inner
             .observer
-            .start_operation("mset_with_ttl", None, None);
+            .observe("mset_with_ttl", None, None, |mut guard| async move {
+                let raw_ttl = match ttl.to_raw_ttl(false) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        guard.finish_err(&err);
+                        return Err(err);
+                    }
+                };
 
-        let raw_ttl = match ttl.into().to_raw_ttl(false) {
-            Ok(t) => t,
-            Err(err) => {
-                guard.finish_err(&err);
-                return Err(err);
-            }
-        };
+                let iter = entries.into_iter();
+                let (lower, _) = iter.size_hint();
+                let mut encoded_entries = Vec::with_capacity(lower);
 
-        let iter = entries.into_iter();
-        let (lower, _) = iter.size_hint();
-        let mut encoded_entries = Vec::with_capacity(lower);
-
-        for (key, value) in iter {
-            let encoded = match self.encode_value(&value).await {
-                Ok(e) => e,
-                Err(err) => {
-                    guard.finish_err(&err);
-                    return Err(err);
+                for (key, value) in iter {
+                    let encoded = match self.encode_value(&value).await {
+                        Ok(e) => e,
+                        Err(err) => {
+                            guard.finish_err(&err);
+                            return Err(err);
+                        }
+                    };
+                    let full_key = self.format_key(key.as_ref()).into_owned();
+                    encoded_entries.push((full_key, encoded.wire));
                 }
-            };
-            let full_key = self.format_key(key.as_ref()).into_owned();
-            encoded_entries.push((full_key, encoded.wire));
-        }
 
-        guard.set_key_count(encoded_entries.len());
+                guard.set_key_count(encoded_entries.len());
 
-        if encoded_entries.is_empty() {
-            guard.finish_ok();
-            return Ok(());
-        }
+                if encoded_entries.is_empty() {
+                    guard.finish_ok();
+                    return Ok(());
+                }
 
-        match self
-            .backend
-            .mset_with_ttl_bytes(&encoded_entries, raw_ttl)
+                match self
+                    .backend
+                    .mset_with_ttl_bytes(&encoded_entries, raw_ttl)
+                    .await
+                {
+                    Ok(()) => {
+                        guard.finish_ok();
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let err = Error::Backend(err);
+                        guard.finish_err(&err);
+                        Err(err)
+                    }
+                }
+            })
             .await
-        {
-            Ok(()) => {
-                guard.finish_ok();
-                Ok(())
-            }
-            Err(err) => {
-                let err = Error::Backend(err);
-                guard.finish_err(&err);
-                Err(err)
-            }
-        }
     }
 
     // --- Key Management ---
@@ -879,75 +923,77 @@ impl<B: RedisBackend> Cache<B> {
     /// Delete a single key (`DEL`). Returns `true` if the key existed and was removed.
     pub async fn delete(&self, key: impl AsRef<str>) -> Result<bool, Error> {
         let key_str = key.as_ref();
-        let guard = self
-            .inner
+        self.inner
             .observer
-            .start_operation("delete", Some(key_str), None);
-        let full_key = self.format_key(key_str).into_owned();
+            .observe("delete", Some(key_str), None, |guard| async move {
+                let full_key = self.format_key(key_str).into_owned();
 
-        match self.backend.del_keys(&[full_key]).await {
-            Ok(count) => {
-                guard.finish_ok();
-                Ok(count > 0)
-            }
-            Err(err) => {
-                let err = Error::Backend(err);
-                guard.finish_err(&err);
-                Err(err)
-            }
-        }
+                match self.backend.del_keys(&[full_key]).await {
+                    Ok(count) => {
+                        guard.finish_ok();
+                        Ok(count > 0)
+                    }
+                    Err(err) => {
+                        let err = Error::Backend(err);
+                        guard.finish_err(&err);
+                        Err(err)
+                    }
+                }
+            })
+            .await
     }
 
     /// Delete multiple keys (`DEL`). Returns the count of keys actually removed.
     pub async fn delete_many<K: AsRef<str>>(&self, keys: &[K]) -> Result<u64, Error> {
-        let guard =
-            self.inner
-                .observer
-                .start_operation("delete_many", None, Some(keys.len()));
+        self.inner
+            .observer
+            .observe("delete_many", None, Some(keys.len()), |guard| async move {
+                if keys.is_empty() {
+                    guard.finish_ok();
+                    return Ok(0);
+                }
 
-        if keys.is_empty() {
-            guard.finish_ok();
-            return Ok(0);
-        }
+                let prefixed: Vec<String> = keys
+                    .iter()
+                    .map(|k| self.format_key(k.as_ref()).into_owned())
+                    .collect();
 
-        let prefixed: Vec<String> = keys
-            .iter()
-            .map(|k| self.format_key(k.as_ref()).into_owned())
-            .collect();
-
-        match self.backend.del_keys(&prefixed).await {
-            Ok(count) => {
-                guard.finish_ok();
-                Ok(count)
-            }
-            Err(err) => {
-                let err = Error::Backend(err);
-                guard.finish_err(&err);
-                Err(err)
-            }
-        }
+                match self.backend.del_keys(&prefixed).await {
+                    Ok(count) => {
+                        guard.finish_ok();
+                        Ok(count)
+                    }
+                    Err(err) => {
+                        let err = Error::Backend(err);
+                        guard.finish_err(&err);
+                        Err(err)
+                    }
+                }
+            })
+            .await
     }
 
     /// Check if a key exists (`EXISTS`).
     pub async fn exists(&self, key: impl AsRef<str>) -> Result<bool, Error> {
         let key_str = key.as_ref();
-        let guard = self
-            .inner
+        self.inner
             .observer
-            .start_operation("exists", Some(key_str), None);
-        let full_key = self.format_key(key_str);
+            .observe("exists", Some(key_str), None, |guard| async move {
+                let full_key = self.format_key(key_str);
 
-        match self.backend.exists_key(&full_key).await {
-            Ok(exists) => {
-                guard.finish_ok();
-                Ok(exists)
-            }
-            Err(err) => {
-                let err = Error::Backend(err);
-                guard.finish_err(&err);
-                Err(err)
-            }
-        }
+                match self.backend.exists_key(&full_key).await {
+                    Ok(exists) => {
+                        guard.finish_ok();
+                        Ok(exists)
+                    }
+                    Err(err) => {
+                        let err = Error::Backend(err);
+                        guard.finish_err(&err);
+                        Err(err)
+                    }
+                }
+            })
+            .await
     }
 
     /// Set or update expiration on an existing key (`PEXPIRE`).
@@ -956,31 +1002,31 @@ impl<B: RedisBackend> Cache<B> {
     /// Returns `Err(Error::InvalidTtl)` if `ttl == Duration::ZERO`.
     pub async fn expire(&self, key: impl AsRef<str>, ttl: Duration) -> Result<bool, Error> {
         let key_str = key.as_ref();
-        let guard = self
-            .inner
+        self.inner
             .observer
-            .start_operation("expire", Some(key_str), None);
+            .observe("expire", Some(key_str), None, |guard| async move {
+                let ttl_ms = match duration_to_px_ms(ttl) {
+                    Ok(ms) => ms,
+                    Err(err) => {
+                        guard.finish_err(&err);
+                        return Err(err);
+                    }
+                };
 
-        let ttl_ms = match duration_to_px_ms(ttl) {
-            Ok(ms) => ms,
-            Err(err) => {
-                guard.finish_err(&err);
-                return Err(err);
-            }
-        };
-
-        let full_key = self.format_key(key_str);
-        match self.backend.pexpire_key(&full_key, ttl_ms).await {
-            Ok(updated) => {
-                guard.finish_ok();
-                Ok(updated)
-            }
-            Err(err) => {
-                let err = Error::Backend(err);
-                guard.finish_err(&err);
-                Err(err)
-            }
-        }
+                let full_key = self.format_key(key_str);
+                match self.backend.pexpire_key(&full_key, ttl_ms).await {
+                    Ok(updated) => {
+                        guard.finish_ok();
+                        Ok(updated)
+                    }
+                    Err(err) => {
+                        let err = Error::Backend(err);
+                        guard.finish_err(&err);
+                        Err(err)
+                    }
+                }
+            })
+            .await
     }
 
     /// Remove expiration from an existing key (`PERSIST`).
@@ -988,45 +1034,47 @@ impl<B: RedisBackend> Cache<B> {
     /// Returns `true` if timeout was removed, `false` if the key did not exist or had no TTL.
     pub async fn persist(&self, key: impl AsRef<str>) -> Result<bool, Error> {
         let key_str = key.as_ref();
-        let guard = self
-            .inner
+        self.inner
             .observer
-            .start_operation("persist", Some(key_str), None);
-        let full_key = self.format_key(key_str);
+            .observe("persist", Some(key_str), None, |guard| async move {
+                let full_key = self.format_key(key_str);
 
-        match self.backend.persist_key(&full_key).await {
-            Ok(updated) => {
-                guard.finish_ok();
-                Ok(updated)
-            }
-            Err(err) => {
-                let err = Error::Backend(err);
-                guard.finish_err(&err);
-                Err(err)
-            }
-        }
+                match self.backend.persist_key(&full_key).await {
+                    Ok(updated) => {
+                        guard.finish_ok();
+                        Ok(updated)
+                    }
+                    Err(err) => {
+                        let err = Error::Backend(err);
+                        guard.finish_err(&err);
+                        Err(err)
+                    }
+                }
+            })
+            .await
     }
 
     /// Query remaining time-to-live (`PTTL`).
     pub async fn ttl(&self, key: impl AsRef<str>) -> Result<TtlStatus, Error> {
         let key_str = key.as_ref();
-        let guard = self
-            .inner
+        self.inner
             .observer
-            .start_operation("ttl", Some(key_str), None);
-        let full_key = self.format_key(key_str);
+            .observe("ttl", Some(key_str), None, |guard| async move {
+                let full_key = self.format_key(key_str);
 
-        match self.backend.pttl_key(&full_key).await {
-            Ok(pttl) => {
-                guard.finish_ok();
-                Ok(TtlStatus::from_pttl_ms(pttl))
-            }
-            Err(err) => {
-                let err = Error::Backend(err);
-                guard.finish_err(&err);
-                Err(err)
-            }
-        }
+                match self.backend.pttl_key(&full_key).await {
+                    Ok(pttl) => {
+                        guard.finish_ok();
+                        Ok(TtlStatus::from_pttl_ms(pttl))
+                    }
+                    Err(err) => {
+                        let err = Error::Backend(err);
+                        guard.finish_err(&err);
+                        Err(err)
+                    }
+                }
+            })
+            .await
     }
 
     // --- Introspection ---
@@ -1034,46 +1082,47 @@ impl<B: RedisBackend> Cache<B> {
     /// Read raw entry metadata without deserializing into a Rust type.
     pub async fn inspect_raw(&self, key: impl AsRef<str>) -> Result<Option<RawEntry>, Error> {
         let key_str = key.as_ref();
-        let guard = self
-            .inner
+        self.inner
             .observer
-            .start_operation("inspect_raw", Some(key_str), None);
-        let full_key = self.format_key(key_str);
+            .observe("inspect_raw", Some(key_str), None, |guard| async move {
+                let full_key = self.format_key(key_str);
 
-        let raw_bytes = match self.backend.get_bytes(&full_key).await {
-            Ok(v) => v,
-            Err(err) => {
-                let err = Error::Backend(err);
-                guard.finish_err(&err);
-                return Err(err);
-            }
-        };
+                let raw_bytes = match self.backend.get_bytes(&full_key).await {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let err = Error::Backend(err);
+                        guard.finish_err(&err);
+                        return Err(err);
+                    }
+                };
 
-        let Some(raw_bytes) = raw_bytes else {
-            guard.finish_ok();
-            return Ok(None);
-        };
+                let Some(raw_bytes) = raw_bytes else {
+                    guard.finish_ok();
+                    return Ok(None);
+                };
 
-        let pttl = match self.backend.pttl_key(&full_key).await {
-            Ok(v) => v,
-            Err(err) => {
-                let err = Error::Backend(err);
-                guard.finish_err(&err);
-                return Err(err);
-            }
-        };
+                let pttl = match self.backend.pttl_key(&full_key).await {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let err = Error::Backend(err);
+                        guard.finish_err(&err);
+                        return Err(err);
+                    }
+                };
 
-        let header = Header::parse(&raw_bytes).map(|(h, _)| h);
-        let raw_len = raw_bytes.len();
-        let ttl = TtlStatus::from_pttl_ms(pttl);
+                let header = Header::parse(&raw_bytes).map(|(h, _)| h);
+                let raw_len = raw_bytes.len();
+                let ttl = TtlStatus::from_pttl_ms(pttl);
 
-        guard.finish_ok();
-        Ok(Some(RawEntry {
-            header,
-            raw_len,
-            ttl,
-            raw_bytes,
-        }))
+                guard.finish_ok();
+                Ok(Some(RawEntry {
+                    header,
+                    raw_len,
+                    ttl,
+                    raw_bytes,
+                }))
+            })
+            .await
     }
 }
 

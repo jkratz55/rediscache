@@ -52,7 +52,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     cache.set("user:42", &user, Duration::from_secs(60)).await?;
-    cache.set("settings:global", &settings, Ttl::Persist).await?;
+    cache
+        .set("settings:global", &settings, Ttl::Persist)
+        .await?;
 
     let fetched_user: Option<User> = cache.get("user:42").await?;
     let fetched_settings: Option<AppSettings> = cache.get("settings:global").await?;

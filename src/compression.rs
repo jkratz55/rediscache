@@ -13,6 +13,7 @@ pub mod snappy;
 #[cfg(feature = "zstd")]
 pub mod zstd;
 
+use std::fmt;
 #[cfg(any(feature = "flate", feature = "gzip", feature = "zstd"))]
 use std::io::Read;
 
@@ -96,6 +97,15 @@ pub struct CustomCodec<C, D> {
     decompress_fn: D,
 }
 
+impl<C, D> fmt::Debug for CustomCodec<C, D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CustomCodec")
+            .field("codec_id", &self.id)
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
 impl<C, D> CustomCodec<C, D>
 where
     C: Fn(&[u8]) -> Result<Vec<u8>, BoxError> + Send + Sync + 'static,
@@ -151,13 +161,12 @@ pub(crate) fn read_bounded<R: Read>(
     match max_decoded_size {
         Some(limit) => {
             let cap = (limit as u64).saturating_add(1);
-            reader
-                .take(cap)
-                .read_to_end(&mut out)
-                .map_err(|source| CompressionError::Decompress {
+            reader.take(cap).read_to_end(&mut out).map_err(|source| {
+                CompressionError::Decompress {
                     codec,
                     source: Box::new(source),
-                })?;
+                }
+            })?;
             if out.len() > limit {
                 return Err(CompressionError::MaxDecodedSizeExceeded { codec, limit });
             }
@@ -199,9 +208,7 @@ mod tests {
         ];
 
         for payload in &cases {
-            let compressed = codec
-                .compress(payload)
-                .expect("compression should succeed");
+            let compressed = codec.compress(payload).expect("compression should succeed");
             let decompressed = codec
                 .decompress(&compressed)
                 .expect("decompression should succeed");

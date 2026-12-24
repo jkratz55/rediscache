@@ -1,5 +1,6 @@
 //! Fluent builder and build-time validation for [`Cache`].
 
+use std::fmt;
 use std::sync::Arc;
 
 use crate::backend::RedisBackend;
@@ -7,9 +8,9 @@ use crate::cache::{Cache, CacheInner};
 use crate::compression::{CompressionCodec, NoCompression};
 use crate::error::BuildError;
 use crate::header::CodecId;
+use crate::otel::Observer;
 #[cfg(feature = "otel")]
 use crate::otel::OtelConfig;
-use crate::otel::Observer;
 #[cfg(feature = "custom-serializers")]
 use crate::serializer::CustomSerializer;
 #[cfg(feature = "msgpack")]
@@ -29,6 +30,29 @@ pub struct CacheBuilder<B> {
     key_prefix: Option<String>,
     mget_batch_size: Option<usize>,
     observer: Observer,
+}
+
+impl<B> fmt::Debug for CacheBuilder<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("CacheBuilder");
+        s.field("backend", &std::any::type_name::<B>())
+            .field(
+                "active_serializer",
+                &self.active_serializer.as_ref().map(|ser| ser.name()),
+            )
+            .field("decode_serializer_count", &self.decode_serializers.len())
+            .field(
+                "active_codec",
+                &self.active_codec.as_ref().map(|c| c.name()),
+            )
+            .field("decode_codec_count", &self.decode_codecs.len())
+            .field("min_compress_size", &self.min_compress_size);
+        #[cfg(feature = "tokio")]
+        s.field("blocking_threshold", &self.blocking_threshold);
+        s.field("key_prefix", &self.key_prefix)
+            .field("mget_batch_size", &self.mget_batch_size)
+            .finish()
+    }
 }
 
 impl<B: RedisBackend> CacheBuilder<B> {
@@ -153,7 +177,8 @@ impl<B: RedisBackend> CacheBuilder<B> {
 
         // Validate and populate serializer lookup table
         let mut serializers: [Option<RegisteredSerializer>; 256] = std::array::from_fn(|_| None);
-        let active_serializer_id = validate_and_insert_serializer(&mut serializers, active_serializer)?;
+        let active_serializer_id =
+            validate_and_insert_serializer(&mut serializers, active_serializer)?;
 
         for ser in self.decode_serializers {
             validate_and_insert_serializer(&mut serializers, ser)?;
@@ -167,11 +192,9 @@ impl<B: RedisBackend> CacheBuilder<B> {
         codecs[CodecId::NONE.as_u8() as usize] = Some(Arc::new(NoCompression));
 
         let active_codec_id = match self.active_codec {
-            Some(codec) => validate_and_insert_codec(
-                &mut codecs,
-                &mut explicitly_registered_codecs,
-                codec,
-            )?,
+            Some(codec) => {
+                validate_and_insert_codec(&mut codecs, &mut explicitly_registered_codecs, codec)?
+            }
             None => CodecId::NONE,
         };
 

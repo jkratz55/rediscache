@@ -70,13 +70,12 @@ impl CompressionCodec for ZstdCodec {
     }
 
     fn decompress(&self, input: &[u8]) -> Result<Vec<u8>, CompressionError> {
-        let decoder =
-            zstd::stream::read::Decoder::new(input).map_err(|source| {
-                CompressionError::Decompress {
-                    codec: self.name(),
-                    source: Box::new(source),
-                }
-            })?;
+        let decoder = zstd::stream::read::Decoder::new(input).map_err(|source| {
+            CompressionError::Decompress {
+                codec: self.name(),
+                source: Box::new(source),
+            }
+        })?;
         read_bounded(decoder, self.name(), self.max_decoded_size)
     }
 

@@ -5,6 +5,7 @@ pub mod json;
 #[cfg(feature = "msgpack")]
 pub mod msgpack;
 
+use std::fmt;
 #[cfg(feature = "custom-serializers")]
 use std::sync::Arc;
 
@@ -52,6 +53,15 @@ pub trait CustomSerializer: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct SerializerConfig {
     pub(crate) inner: RegisteredSerializer,
+}
+
+impl fmt::Debug for SerializerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SerializerConfig")
+            .field("format_id", &self.format_id())
+            .field("name", &self.name())
+            .finish()
+    }
 }
 
 impl SerializerConfig {

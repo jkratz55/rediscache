@@ -76,16 +76,10 @@ pub trait RedisBackend: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), BackendError>> + Send;
 
     /// Execute `DEL keys...`, returning the number of keys removed.
-    fn del_keys(
-        &self,
-        keys: &[String],
-    ) -> impl Future<Output = Result<u64, BackendError>> + Send;
+    fn del_keys(&self, keys: &[String]) -> impl Future<Output = Result<u64, BackendError>> + Send;
 
     /// Execute `EXISTS key`.
-    fn exists_key(
-        &self,
-        key: &str,
-    ) -> impl Future<Output = Result<bool, BackendError>> + Send;
+    fn exists_key(&self, key: &str) -> impl Future<Output = Result<bool, BackendError>> + Send;
 
     /// Execute `PEXPIRE key ttl_ms`.
     fn pexpire_key(
@@ -95,14 +89,8 @@ pub trait RedisBackend: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<bool, BackendError>> + Send;
 
     /// Execute `PERSIST key`.
-    fn persist_key(
-        &self,
-        key: &str,
-    ) -> impl Future<Output = Result<bool, BackendError>> + Send;
+    fn persist_key(&self, key: &str) -> impl Future<Output = Result<bool, BackendError>> + Send;
 
     /// Execute `PTTL key`, returning `-2` (missing), `-1` (persistent), or remaining milliseconds.
-    fn pttl_key(
-        &self,
-        key: &str,
-    ) -> impl Future<Output = Result<i64, BackendError>> + Send;
+    fn pttl_key(&self, key: &str) -> impl Future<Output = Result<i64, BackendError>> + Send;
 }
