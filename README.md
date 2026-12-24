@@ -79,6 +79,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `test-utils` | No | Exports deterministic `InMemoryBackend` for downstream unit tests |
 | `full` | No | Enables `default`, `all-compression`, `cluster`, `otel`, and `tracing` |
 
+## Benchmarks
+
+Measured with `cargo bench --all-features --bench codecs` ([benches/codecs.rs](benches/codecs.rs)) on an **Apple M5 Max** (macOS 27.3, `rustc 1.100.1`). Each entry reports the Criterion round-trip point estimate (encode + decode or compress + decompress), throughput, and encoded byte size for a structured `BenchPayload` with a compressible text body of 128 B, 4 KiB, or 128 KiB.
+
+> **Note:** Real-world compression ratios depend heavily on payload entropy; repetitive JSON/text compresses much further than high-entropy or already-compressed binary data.
+
+### Serializers (Serialize + Deserialize Round-Trip)
+
+| Serializer | 128 B | 4 KiB | 128 KiB |
+|---|---:|---:|---:|
+| `MsgPack` (named, default) | 266 ns (`459 MiB/s`, `180 B`) | 480 ns (`7.95 GiB/s`, `4,125 B`) | 6.44 µs (`18.95 GiB/s`, `131,089 B`) |
+| `MsgPack` (compact) | 219 ns (`557 MiB/s`, `153 B`) | 409 ns (`9.34 GiB/s`, `4,098 B`) | 7.89 µs (`15.48 GiB/s`, `131,062 B`) |
+| `Json` | 305 ns (`400 MiB/s`, `209 B`) | 1.76 µs (`2.17 GiB/s`, `4,153 B`) | 54.46 µs (`2.24 GiB/s`, `131,115 B`) |
+
+### Compression Codecs (Compress + Decompress Round-Trip on MsgPack Payload)
+
+| Codec | 128 B (`180 B` raw) | 4 KiB (`4,125 B` raw) | 128 KiB (`131,089 B` raw) |
+|---|---:|---:|---:|
+| `none` *(copy baseline)* | 30.4 ns (`5.51 GiB/s`, `180 B`) | 107 ns (`35.89 GiB/s`, `4,125 B`) | 4.61 µs (`26.49 GiB/s`, `131,089 B`) |
+| `s2` (`S2Level::Default`) | 101 ns (`1.66 GiB/s`, `129 B`) | 580 ns (`6.62 GiB/s`, `133 B`) | 8.53 µs (`14.31 GiB/s`, `137 B`) |
+| `lz4` | 357 ns (`481 MiB/s`, `140 B`) | 672 ns (`5.71 GiB/s`, `151 B`) | 15.06 µs (`8.11 GiB/s`, `651 B`) |
+| `snappy` | 101 ns (`1.66 GiB/s`, `134 B`) | 1.48 µs (`2.60 GiB/s`, `316 B`) | 15.26 µs (`8.00 GiB/s`, `6,348 B`) |
+| `zstd` (level 3) | 5.45 µs (`31.5 MiB/s`, `130 B`) | 7.95 µs (`495 MiB/s`, `137 B`) | 31.41 µs (`3.89 GiB/s`, `149 B`) |
+| `gzip` (default level 6) | 16.27 µs (`10.5 MiB/s`, `143 B`) | 16.35 µs (`241 MiB/s`, `165 B`) | 123.87 µs (`1.01 GiB/s`, `546 B`) |
+| `flate` (default level 6) | 15.06 µs (`11.4 MiB/s`, `125 B`) | 15.15 µs (`260 MiB/s`, `147 B`) | 134.82 µs (`927 MiB/s`, `528 B`) |
+
+*(Note: `Cache::get` uses a zero-copy `Cow::Borrowed` fast path when `CodecId::NONE` is stored, avoiding even the copy shown in the `none` codec baseline above. Setting `min_compress_size` — e.g. `256` to `1024` bytes — avoids paying `zstd`/`gzip`/`flate` setup latency on small entries.)*
+
 ## Testing & Benchmarks
 
 ```bash
