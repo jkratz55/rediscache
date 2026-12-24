@@ -576,17 +576,10 @@ impl<B: RedisBackend> Cache<B> {
             .await
     }
 
-    async fn fetch_mget_raw<K: AsRef<str>>(
-        &self,
-        keys: &[K],
-    ) -> Result<Vec<Option<Vec<u8>>>, Error> {
-        if keys.is_empty() {
+    async fn fetch_mget_raw(&self, prefixed: &[String]) -> Result<Vec<Option<Vec<u8>>>, Error> {
+        if prefixed.is_empty() {
             return Ok(Vec::new());
         }
-        let prefixed: Vec<String> = keys
-            .iter()
-            .map(|k| self.format_key(k.as_ref()).into_owned())
-            .collect();
 
         match self.inner.mget_batch_size {
             Some(batch_size) if prefixed.len() > batch_size => {
@@ -597,28 +590,34 @@ impl<B: RedisBackend> Cache<B> {
                 }
                 Ok(all)
             }
-            _ => Ok(self.backend.mget_bytes(&prefixed).await?),
+            _ => Ok(self.backend.mget_bytes(prefixed).await?),
         }
     }
 
     /// Fetch multiple keys of the same type `T`. Missing keys are omitted from the returned map.
     ///
-    /// Map keys are always the unprefixed caller-provided keys, even when `key_prefix` is set.
-    /// Respects `mget_batch_size` if configured. Empty slices return an empty map without hitting
-    /// the server.
-    pub async fn mget<T: DeserializeOwned, K: AsRef<str>>(
+    /// Accepts arrays, slices, `Vec`s, or any `IntoIterator` yielding items that implement
+    /// `AsRef<str>`. Map keys are always the unprefixed caller-provided keys, even when
+    /// `key_prefix` is set. Respects `mget_batch_size` if configured. Empty iterables return
+    /// an empty map without hitting the server.
+    pub async fn mget<T: DeserializeOwned>(
         &self,
-        keys: &[K],
+        keys: impl IntoIterator<Item: AsRef<str>>,
     ) -> Result<HashMap<String, T>, Error> {
+        let prefixed: Vec<String> = keys
+            .into_iter()
+            .map(|k| self.format_key(k.as_ref()).into_owned())
+            .collect();
+
         self.inner
             .observer
-            .observe("mget", None, Some(keys.len()), |guard| async move {
-                if keys.is_empty() {
+            .observe("mget", None, Some(prefixed.len()), |guard| async move {
+                if prefixed.is_empty() {
                     guard.finish_ok();
                     return Ok(HashMap::new());
                 }
 
-                let raws = match self.fetch_mget_raw(keys).await {
+                let raws = match self.fetch_mget_raw(&prefixed).await {
                     Ok(v) => v,
                     Err(err) => {
                         guard.finish_err(&err);
@@ -626,8 +625,8 @@ impl<B: RedisBackend> Cache<B> {
                     }
                 };
 
-                let mut results = HashMap::with_capacity(keys.len());
-                for (key, maybe_raw) in keys.iter().zip(raws) {
+                let mut results = HashMap::with_capacity(prefixed.len());
+                for (prefixed_key, maybe_raw) in prefixed.into_iter().zip(raws) {
                     match maybe_raw {
                         None => {
                             self.inner.observer.record_lookup("mget", false);
@@ -636,7 +635,14 @@ impl<B: RedisBackend> Cache<B> {
                             self.inner.observer.record_lookup("mget", true);
                             match self.decode_value::<T>(raw).await {
                                 Ok(decoded) => {
-                                    results.insert(key.as_ref().to_string(), decoded.value);
+                                    let unprefixed = match &self.inner.key_prefix {
+                                        Some(prefix) => prefixed_key
+                                            .strip_prefix(prefix.as_str())
+                                            .unwrap_or(&prefixed_key)
+                                            .to_owned(),
+                                        None => prefixed_key,
+                                    };
+                                    results.insert(unprefixed, decoded.value);
                                 }
                                 Err(err) => {
                                     guard.finish_err(&err);
@@ -655,51 +661,62 @@ impl<B: RedisBackend> Cache<B> {
 
     /// Fetch multiple keys preserving input order (`None` for misses, avoiding key cloning).
     ///
-    /// Respects `mget_batch_size` if configured. Empty slices return an empty `Vec` without
-    /// hitting the server.
-    pub async fn mget_ordered<T: DeserializeOwned, K: AsRef<str>>(
+    /// Accepts arrays, slices, `Vec`s, or any `IntoIterator` yielding items that implement
+    /// `AsRef<str>`. Respects `mget_batch_size` if configured. Empty iterables return an empty
+    /// `Vec` without hitting the server.
+    pub async fn mget_ordered<T: DeserializeOwned>(
         &self,
-        keys: &[K],
+        keys: impl IntoIterator<Item: AsRef<str>>,
     ) -> Result<Vec<Option<T>>, Error> {
+        let prefixed: Vec<String> = keys
+            .into_iter()
+            .map(|k| self.format_key(k.as_ref()).into_owned())
+            .collect();
+
         self.inner
             .observer
-            .observe("mget_ordered", None, Some(keys.len()), |guard| async move {
-                if keys.is_empty() {
-                    guard.finish_ok();
-                    return Ok(Vec::new());
-                }
-
-                let raws = match self.fetch_mget_raw(keys).await {
-                    Ok(v) => v,
-                    Err(err) => {
-                        guard.finish_err(&err);
-                        return Err(err);
+            .observe(
+                "mget_ordered",
+                None,
+                Some(prefixed.len()),
+                |guard| async move {
+                    if prefixed.is_empty() {
+                        guard.finish_ok();
+                        return Ok(Vec::new());
                     }
-                };
 
-                let mut results = Vec::with_capacity(keys.len());
-                for maybe_raw in raws {
-                    match maybe_raw {
-                        None => {
-                            self.inner.observer.record_lookup("mget_ordered", false);
-                            results.push(None);
+                    let raws = match self.fetch_mget_raw(&prefixed).await {
+                        Ok(v) => v,
+                        Err(err) => {
+                            guard.finish_err(&err);
+                            return Err(err);
                         }
-                        Some(raw) => {
-                            self.inner.observer.record_lookup("mget_ordered", true);
-                            match self.decode_value::<T>(raw).await {
-                                Ok(decoded) => results.push(Some(decoded.value)),
-                                Err(err) => {
-                                    guard.finish_err(&err);
-                                    return Err(err);
+                    };
+
+                    let mut results = Vec::with_capacity(prefixed.len());
+                    for maybe_raw in raws {
+                        match maybe_raw {
+                            None => {
+                                self.inner.observer.record_lookup("mget_ordered", false);
+                                results.push(None);
+                            }
+                            Some(raw) => {
+                                self.inner.observer.record_lookup("mget_ordered", true);
+                                match self.decode_value::<T>(raw).await {
+                                    Ok(decoded) => results.push(Some(decoded.value)),
+                                    Err(err) => {
+                                        guard.finish_err(&err);
+                                        return Err(err);
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                guard.finish_ok();
-                Ok(results)
-            })
+                    guard.finish_ok();
+                    Ok(results)
+                },
+            )
             .await
     }
 
@@ -944,32 +961,43 @@ impl<B: RedisBackend> Cache<B> {
     }
 
     /// Delete multiple keys (`DEL`). Returns the count of keys actually removed.
-    pub async fn delete_many<K: AsRef<str>>(&self, keys: &[K]) -> Result<u64, Error> {
+    ///
+    /// Accepts arrays, slices, `Vec`s, or any `IntoIterator` yielding items that implement
+    /// `AsRef<str>`. Empty iterables return `Ok(0)` without hitting the server.
+    pub async fn delete_many(
+        &self,
+        keys: impl IntoIterator<Item: AsRef<str>>,
+    ) -> Result<u64, Error> {
+        let prefixed: Vec<String> = keys
+            .into_iter()
+            .map(|k| self.format_key(k.as_ref()).into_owned())
+            .collect();
+
         self.inner
             .observer
-            .observe("delete_many", None, Some(keys.len()), |guard| async move {
-                if keys.is_empty() {
-                    guard.finish_ok();
-                    return Ok(0);
-                }
-
-                let prefixed: Vec<String> = keys
-                    .iter()
-                    .map(|k| self.format_key(k.as_ref()).into_owned())
-                    .collect();
-
-                match self.backend.del_keys(&prefixed).await {
-                    Ok(count) => {
+            .observe(
+                "delete_many",
+                None,
+                Some(prefixed.len()),
+                |guard| async move {
+                    if prefixed.is_empty() {
                         guard.finish_ok();
-                        Ok(count)
+                        return Ok(0);
                     }
-                    Err(err) => {
-                        let err = Error::Backend(err);
-                        guard.finish_err(&err);
-                        Err(err)
+
+                    match self.backend.del_keys(&prefixed).await {
+                        Ok(count) => {
+                            guard.finish_ok();
+                            Ok(count)
+                        }
+                        Err(err) => {
+                            let err = Error::Backend(err);
+                            guard.finish_err(&err);
+                            Err(err)
+                        }
                     }
-                }
-            })
+                },
+            )
             .await
     }
 

@@ -206,24 +206,41 @@ async fn unified_cache_handles_multiple_types_and_all_operations() {
     batch.insert("k2", 20u32);
     cache.mset(&batch).await.unwrap();
 
-    let fetched: HashMap<String, u32> = cache.mget(&["k1", "k2", "k3"]).await.unwrap();
+    let fetched: HashMap<String, u32> = cache.mget(["k1", "k2", "k3"]).await.unwrap();
     assert_eq!(fetched.len(), 2);
     assert_eq!(fetched.get("k1"), Some(&10));
     assert_eq!(fetched.get("k2"), Some(&20));
 
-    let ordered: Vec<Option<u32>> = cache.mget_ordered(&["k2", "k3", "k1"]).await.unwrap();
+    let ordered: Vec<Option<u32>> = cache.mget_ordered(["k2", "k3", "k1"]).await.unwrap();
     assert_eq!(ordered, vec![Some(20), None, Some(10)]);
 
-    // Empty slices skip backend cleanly
-    assert!(cache.mget::<u32, &str>(&[]).await.unwrap().is_empty());
+    // Also works with slices, Vec<String>, and lazy iterators
+    let key_vec = vec!["k1".to_string(), "k2".to_string()];
+    assert_eq!(cache.mget::<u32>(&key_vec).await.unwrap().len(), 2);
+    assert_eq!(
+        cache
+            .mget_ordered::<u32>((1..=3).map(|i| format!("k{i}")))
+            .await
+            .unwrap(),
+        vec![Some(10), Some(20), None]
+    );
+
+    // Empty iterables skip backend cleanly
     assert!(
         cache
-            .mget_ordered::<u32, &str>(&[])
+            .mget::<u32>(std::iter::empty::<&str>())
             .await
             .unwrap()
             .is_empty()
     );
-    assert_eq!(cache.delete_many::<&str>(&[]).await.unwrap(), 0);
+    assert!(
+        cache
+            .mget_ordered::<u32>([] as [&str; 0])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(cache.delete_many([] as [&str; 0]).await.unwrap(), 0);
 
     // mset_with_ttl
     assert!(matches!(
@@ -241,11 +258,14 @@ async fn unified_cache_handles_multiple_types_and_all_operations() {
     tokio::time::advance(Duration::from_secs(5)).await;
     assert_eq!(cache.get::<u32>("t1").await.unwrap(), None);
 
-    // delete & delete_many
+    // delete & delete_many (arrays and lazy iterators)
     assert!(cache.delete("k1").await.unwrap());
     assert!(!cache.delete("k1").await.unwrap());
     assert_eq!(
-        cache.delete_many(&["k1", "k2", "missing"]).await.unwrap(),
+        cache
+            .delete_many(["k1", "k2", "missing"].into_iter())
+            .await
+            .unwrap(),
         1
     );
 }

@@ -52,7 +52,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let fetched: Option<User> = cache.get("user:42").await?;
     let settings: Option<AppSettings> = cache.get("settings:global").await?;
-    let users: HashMap<String, User> = cache.mget(&["user:42", "user:43"]).await?;
+    let users: HashMap<String, User> = cache.mget(["user:42", "user:43"]).await?;
     let _ = (fetched, settings, users);
     Ok(())
 }
